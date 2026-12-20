@@ -20,26 +20,29 @@
 -- ============================================================================
 local CONFIG = {
   -- SLOTS: numeros de CAR_n del entry_list.ini (empezando en 0), da igual quien los ocupe.
-  hudSlots = { 34, 35 },            -- slots en los que se dibuja el HUD.         Ej: { 21 }
-  hiddenSlots = { 33, 34, 35 },         -- slots que NO salen en la torre de tiempos.  Ej: { 21 }
-  safetyCarSlots = { 33 },  -- slot(s) del Safety Car: no salen en la torre y activan el estado SC
+  hudSlots = {},            -- slots en los que se dibuja el HUD.         Ej: { 21 }
+  hiddenSlots = {},         -- slots que NO salen en la torre de tiempos.  Ej: { 21 }
+  safetyCarSlots = { 20 },  -- slot(s) del Safety Car: no salen en la torre y activan el estado SC
   debugSlots = false,       -- true: dibuja un panel con tu slot y el de cada coche (para comprobar)
 
   -- Estado de pista
-  stoppedSeconds = 1,              -- un coche parado en pista tanto tiempo => amarilla en su sector
+  stoppedSeconds = 3,              -- un coche parado en pista tanto tiempo => amarilla en su sector
   stoppedSpeedKmh = 10,            -- por debajo de esta velocidad se considera parado
 
   defaultMode = 'interval',      -- 'interval' | 'leader'
   nameFormat = 'surname',        -- 'surname' | 'tla' (3 letras) | 'full'
-  keyToggleMode = 'F9',
-  keyToggleHud = 'F10',
+  keyToggleMode = 'F7',
+  keyToggleHud = 'F8',
   clickToFocus = true,          -- clic en una fila de la torre => seguir a ese piloto
   keyPrevCar = 'PageUp',        -- coche anterior de la torre (alternativa si no hay cursor)
   keyNextCar = 'PageDown',      -- coche siguiente de la torre
 
+  raceMinutes = 75,               -- carrera POR TIEMPO: duracion en minutos (0 = no es por tiempo)
+  raceLaps = 0,                  -- carrera POR VUELTAS: total de vueltas (0 = usar el valor del juego)
   maxRows = 24,
   checkpoints = 300,             -- resolucion del calculo de gaps (por vuelta)
-  statusTop = 30,
+  statusTop = 30,                -- px (a 1080p) desde arriba del banner de estado de pista; evita el
+                                 -- recuadro de sesion/vueltas del propio AC, que no se puede ocultar
 
   -- Escudo por equipo (ruta local o URL). Si no hay, se usa ui/badge.png del coche.
   -- Ejemplo: ['Vasser Sullivan'] = 'https://tu-servidor/badges/vasser.png'
@@ -59,6 +62,7 @@ local CONFIG = {
     -- V = { label = 'V', color = { ... } },              -- anade aqui compuestos propios
   },
 }
+
 -- ============================================================================
 -- UTILIDADES
 -- ============================================================================
@@ -239,8 +243,11 @@ end
 -- Si el evento no llega (plugin ausente, o CSP no permite dos scripts con la misma clave),
 -- se usa el contador del juego como antes.
 -- ============================================================================
-S.kcr = { state = nil, pending = {}, armed = false, started = false, ok = false }
+S.kcr = { state = nil, pending = {}, armed = false, started = false, ok = false,
+          clock = { elapsed = 0, running = false, since = 0, known = false } }
 local KCR_FRESH = { Idle = true, Grid = true, Formation = true }
+-- El reloj deportivo del servidor solo corre en estos estados (bandera roja, formacion y rolling NO cuentan)
+local KCR_CLOCK_RUNS = { Green = true, Yellow = true, SafetyCar = true }
 
 pcall(function()
   -- Misma estructura (nombres, tipos, tamanos y orden alfabetico) que KCROnlineEvents.cs / kcrleague.lua
@@ -271,7 +278,7 @@ pcall(function()
   }, function(sender, m)
     if m and type(m.state) == 'string' and m.state ~= '' then
       local q = S.kcr.pending
-      q[#q + 1] = m.state
+      q[#q + 1] = { m.state, S.now }
       if #q > 16 then table.remove(q, 1) end
     end
   end)
@@ -283,8 +290,18 @@ local function raceBase(cs)
   return (cs.total or 0) - sp + (sp > 0.5 and 1 or 0)   -- la meta mas cercana por delante (parrilla) o por detras
 end
 
-local function kcrOnState(ns)
+local function kcrOnState(ns, t)
   local K = S.kcr
+  local prev = K.state
+  -- reloj deportivo: misma regla que SessionState.SetExternalRaceRunning del servidor
+  local c = K.clock
+  if c.running then c.elapsed = c.elapsed + math.max(0, t - c.since) end
+  c.running = KCR_CLOCK_RUNS[ns] == true
+  c.since = t
+  if KCR_FRESH[ns] or (prev == 'Finished' and ns ~= 'Finished' and not c.running) then
+    c.elapsed = 0
+    c.known = KCR_FRESH[ns] or c.known
+  end
   K.state = ns
   if KCR_FRESH[ns] then
     K.armed, K.started = true, false            -- carrera nueva: todavia no ha empezado
@@ -295,6 +312,15 @@ local function kcrOnState(ns)
       if cs.total then cs.rbase = raceBase(cs) end
     end
   end
+end
+
+-- Milisegundos de carrera deportiva transcurridos, o nil si no se ha visto el inicio (script cargado a media carrera)
+local function raceElapsedMs()
+  local c = S.kcr.clock
+  if not c.known then return nil end
+  local e = c.elapsed
+  if c.running then e = e + math.max(0, S.now - c.since) end
+  return e * 1000
 end
 
 -- Progreso de carrera en vueltas (0 = linea de salida). Sin datos de KCRLeague usa el contador del juego.
@@ -311,6 +337,7 @@ local function resetAll()
   S.cars = {}
   S.bestSec = {}
   S.bestLap = nil
+  S.kcr.clock = { elapsed = 0, running = false, since = 0, known = false }
   S.kcr.state, S.kcr.armed, S.kcr.started = nil, false, false   -- 'pending' se conserva: un evento puede llegar justo al cambiar de sesion
 end
 
@@ -664,6 +691,20 @@ local function sessionInfo(sim)
   end
   local laps = sess and tonumber(sess.laps) or 0
   local timed = sess and sess.isTimedRace or false
+  S.raceMinutes = nil
+  if kind == 'race' then
+    -- Con KCRLeague el cliente recibe TIME=0 / LAPS=9999 (el reglamento real no viaja al cliente):
+    -- el objetivo se toma de CONFIG; si no hay, del juego solo cuando es un valor real.
+    if laps >= 9999 then laps = 0 end
+    if (CONFIG.raceMinutes or 0) > 0 then
+      timed, laps, S.raceMinutes = true, (CONFIG.raceLaps or 0), CONFIG.raceMinutes
+    elseif (CONFIG.raceLaps or 0) > 0 then
+      timed, laps = false, CONFIG.raceLaps
+    elseif timed then
+      S.raceMinutes = tonumber(sess and sess.durationMinutes) or 0
+      if S.raceMinutes <= 0 then S.raceMinutes = nil end
+    end
+  end
   return kind, laps, timed, sess
 end
 
@@ -801,7 +842,7 @@ function script.update(dt)
     local q = S.kcr.pending
     if #q > 0 then
       S.kcr.pending = {}
-      for _, ns in ipairs(q) do kcrOnState(ns) end
+      for _, ev in ipairs(q) do kcrOnState(ev[1], ev[2]) end
     end
     local kind, laps, timed = sessionInfo(sim)
     updateTrack(sim, kind, laps, timed)
@@ -942,12 +983,19 @@ local function drawTower(rows, kind, sim, laps, timed, sess, u, focusIdx, trackL
   ui.drawRectFilled(vec2(x0, y0), vec2(x0 + W, y0 + headH), COL.bgHead(), 4 * u, 3)
   local title
   if kind == 'race' then
-    if laps and laps > 0 and not timed then
-      local lead = rows[1] and raceProgress(rows[1].cs) or 0
-      local lap = math.max(1, math.floor(lead) + 1)
+    local lead = rows[1] and raceProgress(rows[1].cs) or 0
+    local lap = math.max(1, math.floor(lead) + 1)
+    if timed and S.raceMinutes then
+      -- tiempo restante DEPORTIVO (el que cuenta KCRLeague: sin bandera roja ni formacion)
+      local el = raceElapsedMs()
+      local left = el and math.max(0, S.raceMinutes * 60000 - el) or nil
+      title = string.format('LAP %d  \194\183  %s', lap, fmtClock(left))
+    elseif timed then
+      title = string.format('LAP %d', lap)
+    elseif laps and laps > 0 then
       if lap > laps then title = 'FINISH' else title = string.format('LAP %d/%d', lap, laps) end
     else
-      title = 'RACE  ' .. fmtClock(timeLeftMs(sim, sess))
+      title = string.format('LAP %d', lap)
     end
   elseif kind == 'qualy' then
     title = 'QUALY  ' .. fmtClock(timeLeftMs(sim, sess))
@@ -1353,4 +1401,3 @@ function script.drawUI(dt)
   end)
   if not ok then logOnce('drawUI: ' .. tostring(err)) end
 end
-
