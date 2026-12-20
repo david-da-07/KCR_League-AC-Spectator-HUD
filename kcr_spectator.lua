@@ -20,9 +20,9 @@
 -- ============================================================================
 local CONFIG = {
   -- SLOTS: numeros de CAR_n del entry_list.ini (empezando en 0), da igual quien los ocupe.
-  hudSlots = {34},            -- slots en los que se dibuja el HUD.         Ej: { 21 }
-  hiddenSlots = {34},         -- slots que NO salen en la torre de tiempos.  Ej: { 21 }
-  safetyCarSlots = { 33 },  -- slot(s) del Safety Car: no salen en la torre y activan el estado SC
+  hudSlots = {23,24},            -- slots en los que se dibuja el HUD.         Ej: { 21 }
+  hiddenSlots = {22,23,24},         -- slots que NO salen en la torre de tiempos.  Ej: { 21 }
+  safetyCarSlots = { 22 },  -- slot(s) del Safety Car: no salen en la torre y activan el estado SC
   debugSlots = false,       -- true: dibuja un panel con tu slot y el de cada coche (para comprobar)
 
   -- Estado de pista
