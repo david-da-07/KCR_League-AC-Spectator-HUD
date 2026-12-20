@@ -20,9 +20,9 @@
 -- ============================================================================
 local CONFIG = {
   -- SLOTS: numeros de CAR_n del entry_list.ini (empezando en 0), da igual quien los ocupe.
-  hudSlots = {},            -- slots en los que se dibuja el HUD.         Ej: { 21 }
-  hiddenSlots = {},         -- slots que NO salen en la torre de tiempos.  Ej: { 21 }
-  safetyCarSlots = { 20 },  -- slot(s) del Safety Car: no salen en la torre y activan el estado SC
+  hudSlots = {34},            -- slots en los que se dibuja el HUD.         Ej: { 21 }
+  hiddenSlots = {34},         -- slots que NO salen en la torre de tiempos.  Ej: { 21 }
+  safetyCarSlots = { 33 },  -- slot(s) del Safety Car: no salen en la torre y activan el estado SC
   debugSlots = false,       -- true: dibuja un panel con tu slot y el de cada coche (para comprobar)
 
   -- Estado de pista
@@ -37,7 +37,7 @@ local CONFIG = {
   keyPrevCar = 'PageUp',        -- coche anterior de la torre (alternativa si no hay cursor)
   keyNextCar = 'PageDown',      -- coche siguiente de la torre
 
-  raceMinutes = 75,               -- carrera POR TIEMPO: duracion en minutos (0 = no es por tiempo)
+  raceMinutes = 60,               -- carrera POR TIEMPO: duracion en minutos (0 = no es por tiempo)
   raceLaps = 0,                  -- carrera POR VUELTAS: total de vueltas (0 = usar el valor del juego)
   maxRows = 24,
   checkpoints = 300,             -- resolucion del calculo de gaps (por vuelta)
