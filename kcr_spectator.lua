@@ -23,7 +23,7 @@ local CONFIG = {
   hudSlots = {23,24},            -- slots en los que se dibuja el HUD.         Ej: { 21 }
   hiddenSlots = {22,23,24},         -- slots que NO salen en la torre de tiempos.  Ej: { 21 }
   safetyCarSlots = { 22 },  -- slot(s) del Safety Car: no salen en la torre y activan el estado SC
-  debugSlots = false,       -- true: dibuja un panel con tu slot y el de cada coche (para comprobar)
+  debugSlots = false,      -- true: dibuja un panel con tu slot y el de cada coche (para comprobar)
 
   -- Estado de pista
   stoppedSeconds = 3,              -- un coche parado en pista tanto tiempo => amarilla en su sector
@@ -36,8 +36,13 @@ local CONFIG = {
   clickToFocus = true,          -- clic en una fila de la torre => seguir a ese piloto
   keyPrevCar = 'PageUp',        -- coche anterior de la torre (alternativa si no hay cursor)
   keyNextCar = 'PageDown',      -- coche siguiente de la torre
+  keyToggleNames = 'F9',        -- muestra/oculta el nombre del piloto encima de cada coche
+  nameTagsDefault = false,      -- true: las etiquetas empiezan visibles
+  nameTagHeight = 1.4,          -- metros sobre el coche a los que se dibuja la etiqueta
+  keyOwnCar = 'Home',           -- vuelve a tu coche (camara conducible) para poder conducir
+  hideNativeSessionInfo = true, -- oculta la pastilla de tiempo/sesion de AC mientras el HUD esta visible
 
-  raceMinutes = 60,               -- carrera POR TIEMPO: duracion en minutos (0 = no es por tiempo)
+  raceMinutes = 0,               -- carrera POR TIEMPO: duracion en minutos (0 = no es por tiempo)
   raceLaps = 0,                  -- carrera POR VUELTAS: total de vueltas (0 = usar el valor del juego)
   maxRows = 24,
   checkpoints = 300,             -- resolucion del calculo de gaps (por vuelta)
@@ -73,6 +78,8 @@ local S = {
   cars = {},
   mode = CONFIG.defaultMode,
   hud = true,
+  names = CONFIG.nameTagsDefault,
+  nativeHidden = false,
   sessionIdx = nil,
   secStart = nil,      -- posiciones de spline donde empieza cada sector
   bestSec = {},        -- mejores sectores globales (ms)
@@ -825,12 +832,31 @@ local function updateTrack(sim, kind, laps, timed)
   S.track = T
 end
 
+-- Oculta/restaura la pastilla nativa de sesion de AC (mismo elemento y patron que usa KCRLeague).
+local nativeReleaseRegistered = false
+local function syncNativeHud()
+  local want = (CONFIG.hideNativeSessionInfo and S.hud and isHudClient()) and true or false
+  if want == S.nativeHidden then return end
+  S.nativeHidden = want
+  if type(ac.disableExtraHUDElements) ~= 'function' then
+    logOnce('ac.disableExtraHUDElements no esta disponible: no se puede ocultar el HUD nativo')
+    return
+  end
+  if want and not nativeReleaseRegistered and type(ac.onRelease) == 'function' then
+    nativeReleaseRegistered = true
+    pcall(ac.onRelease, function() pcall(ac.disableExtraHUDElements, 'sessionTime', false) end)
+  end
+  local ok, err = pcall(ac.disableExtraHUDElements, 'sessionTime', want)
+  if not ok then logOnce('ac.disableExtraHUDElements fallo: ' .. tostring(err)) end
+end
+
 function script.update(dt)
   local ok, err = pcall(function()
     S.now = S.now + (dt or 0)
     local sim = ac.getSim()
     if not sim then return end
     if not S.secStart then S.secStart = loadSectors() end
+    syncNativeHud()
     if S.sessionIdx ~= sim.currentSessionIndex then
       S.sessionIdx = sim.currentSessionIndex
       resetAll()
@@ -1338,6 +1364,49 @@ local function handleFocusInput(rows, focusIdx)
   end
 end
 
+-- Punto del mundo -> pantalla. Devuelve nil si no se puede proyectar o esta detras de la camara.
+local function projectToScreen(pos)
+  local fn = (render and render.projectPoint) or (ui and ui.projectPoint)
+  if not fn then
+    logOnce('no hay render.projectPoint: las etiquetas sobre los coches no estan disponibles en esta version de CSP')
+    return nil
+  end
+  local cp, cf = try(ac.getCameraPosition), try(ac.getCameraForward)
+  if cp and cf then
+    local dx, dy, dz = pos.x - cp.x, pos.y - cp.y, pos.z - cp.z
+    if dx * cf.x + dy * cf.y + dz * cf.z <= 0 then return nil end
+  end
+  local p = try(fn, pos)
+  if not p or not p.x or not p.y then return nil end
+  return p
+end
+
+local function drawNameTags(rows, focusIdx, u)
+  local sc = ui.windowSize()
+  for _, r in ipairs(rows) do
+    local pos = r.car.position
+    if pos and r.info and r.i ~= focusIdx then
+      local p = projectToScreen(vec3(pos.x, pos.y + (CONFIG.nameTagHeight or 1.4), pos.z))
+      if p and p.x > 0 and p.y > 0 and p.x < sc.x and p.y < sc.y then
+        local label = r.info.label or r.info.name or ''
+        local size = 18 * u
+        local w = textWidth(label, size) + 14 * u
+        local x, y = p.x - w / 2, p.y - size - 8 * u
+        ui.drawRectFilled(vec2(x, y), vec2(x + w, y + size + 6 * u), rgbm(0.05, 0.05, 0.05, 0.78), 3 * u)
+        drawText(label, size, x + 7 * u, y + 2 * u, COL.white())
+      end
+    end
+  end
+end
+
+local function goToOwnCar()
+  focusCarIndex(0)
+  if ac.setCurrentCamera and ac.CameraMode and ac.CameraMode.Drivable then
+    local ok, err = pcall(ac.setCurrentCamera, ac.CameraMode.Drivable)
+    if not ok then logOnce('ac.setCurrentCamera fallo: ' .. tostring(err)) end
+  end
+end
+
 local function drawHud()
   local sim = ac.getSim()
   if not sim or not S.secStart then return end
@@ -1352,6 +1421,7 @@ local function drawHud()
   drawTrackStatus(u, W)
   drawTower(rows, kind, sim, laps, timed, sess, u, focusIdx, trackLen)
   handleFocusInput(rows, focusIdx)
+  if S.names then drawNameTags(rows, focusIdx, u) end
 
   local focusRow
   for _, r in ipairs(rows) do if r.i == focusIdx then focusRow = r end end
@@ -1392,6 +1462,12 @@ function script.drawUI(dt)
       S.mode = (S.mode == 'interval') and 'leader' or 'interval'
     end
     if k2 and ui.keyboardButtonPressed(k2, false) then S.hud = not S.hud end
+    if isHudClient() then
+      local k3 = keyIndex(CONFIG.keyToggleNames)
+      local k4 = keyIndex(CONFIG.keyOwnCar)
+      if k3 and ui.keyboardButtonPressed(k3, false) then S.names = not S.names end
+      if k4 and ui.keyboardButtonPressed(k4, false) then goToOwnCar() end
+    end
     if CONFIG.debugSlots then pcall(drawSlotDebug) end
     if not S.hud or not isHudClient() then return end
     local fontPushed = pcall(ui.pushDWriteFont, 'Segoe UI;Weight=Bold')
