@@ -62,8 +62,8 @@ local CONFIG = {
     [23] = "King's Championship Racing",
     [24] = "King's Championship Racing",
   },
-  hudSlots = {},            -- slots en los que se dibuja el HUD.         Ej: { 21 }
-  hiddenSlots = {},         -- slots que NO salen en la torre de tiempos.  Ej: { 21 }
+  hudSlots = { 22, 23, 24 },            -- slots en los que se dibuja el HUD.         Ej: { 21 }
+  hiddenSlots = { 22, 23, 24 },         -- slots que NO salen en la torre de tiempos.  Ej: { 21 }
   safetyCarSlots = { 22, 23, 24 },  -- slot(s) del Safety Car: no salen en la torre y activan el estado SC
   debugSlots = false,       -- true: dibuja un panel con tu slot y el de cada coche (para comprobar)
 
