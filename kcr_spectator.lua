@@ -20,7 +20,7 @@
 -- ============================================================================
 local CONFIG = {
   -- SLOTS: numeros de CAR_n del entry_list.ini (empezando en 0), da igual quien los ocupe.
-  -- Si la lista está vacía, F8 abre el HUD en el equipo del espectador.
+  -- Si hudSlots está vacío, J abre el HUD del espectador; SC configurado arranca visible.
   -- Para restringir la emisión, indica los slots concretos y ocúltalos en hiddenSlots.
   autoSeconds = 12,
   cameraMinHold = 4,           -- segundos mínimos entre luchas; incidente nuevo tiene prioridad
@@ -61,6 +61,7 @@ local CONFIG = {
     [23] = "King's Championship Racing",
     [24] = "King's Championship Racing",
   },
+  autoHudForSafetyCar = true, -- autoactivar solo en slots de SC si hudSlots está vacío
   hudSlots = { 22, 23, 24 },            -- slots en los que se dibuja el HUD.         Ej: { 21 }
   hiddenSlots = { 22, 23, 24 },         -- slots que NO salen en la torre de tiempos.  Ej: { 21 }
   safetyCarSlots = { 22, 23, 24 },  -- slot(s) del Safety Car: no salen en la torre y activan el estado SC
@@ -105,7 +106,7 @@ local CONFIG = {
   defaultMode = 'interval',      -- 'interval' | 'leader'
   nameFormat = 'surname',        -- 'surname' | 'tla' (3 letras) | 'full'
   keyToggleMode = 'F7',
-  keyToggleHud = 'F8',
+  keyToggleHud = 'J',           -- F8 es captura nativa de AC
   clickToFocus = true,          -- clic en una fila de la torre => seguir a ese piloto
   keyPrevCar = 'PageUp',        -- coche anterior de la torre (alternativa si no hay cursor)
   keyNextCar = 'PageDown',      -- coche siguiente de la torre
@@ -154,7 +155,7 @@ local S = {
   now = 0,
   cars = {},
   mode = CONFIG.defaultMode,
-  hud = #CONFIG.hudSlots>0,
+  hud = next(CONFIG.hudSlots)~=nil,
   names = CONFIG.nameTagsDefault,
   nativeHidden = false,
   sessionIdx = nil,
@@ -196,8 +197,13 @@ end
 
 -- Slot del servidor (CAR_n) de un coche. Se usa car.sessionID (indice de la entry list);
 -- si no existiera en tu version de CSP se usa el indice del cliente y se avisa en el log.
+local function slotNumber(v)
+  if type(v)=='string' then v=v:match('^[Cc][Aa][Rr]_(%d+)$') or v end
+  return tonumber(v)
+end
 local function slotOf(car, i)
-  local s = car and car.sessionID
+  local s = car and try(function() return car.sessionID end)
+  s=slotNumber(s)
   if s == nil then
     logOnce('car.sessionID no disponible: se usa el indice del cliente como slot')
     return i
@@ -206,18 +212,56 @@ local function slotOf(car, i)
 end
 
 local function inList(list, v)
-  for _, x in ipairs(list) do
-    if x == v then return true end
+  local n=slotNumber(v)
+  if n==nil then return false end
+  for k,x in pairs(list or {}) do
+    local candidate=x==true and slotNumber(k) or slotNumber(x)
+    if candidate==n then return true end
   end
   return false
+end
+local function slotsText(list)
+  local r={}
+  for k,x in pairs(list or {}) do
+    local n=x==true and slotNumber(k) or slotNumber(x)
+    if n~=nil then r[#r+1]=n end
+  end
+  table.sort(r)
+  return #r>0 and table.concat(r,', ') or 'TODOS (manual)'
 end
 
 -- El HUD solo se dibuja si el coche local (indice 0 del cliente) esta en uno de hudSlots.
 local function isHudClient()
-  if #CONFIG.hudSlots == 0 then return S.hud end
+  if next(CONFIG.hudSlots)==nil then return S.hud end
   local car = ac.getCar(0)
   if not car then return false end
   return inList(CONFIG.hudSlots, slotOf(car, 0))
+end
+
+-- Inicializar una vez cuando CSP haya asignado el slot local. No reabrir el
+-- HUD si el usuario lo ha cerrado manualmente y no mostrarlo a pilotos normales.
+local function initAutoHud()
+  if S.hudAutoInitialized then return end
+  local c=try(ac.getCar,0)
+  if not c or c.isConnected==false then return end
+  S.hudAutoInitialized=true
+  -- Aviso breve independiente del permiso de HUD para comprobar el slot real.
+local function drawHudNotice()
+  if not S.hudNoticeUntil or S.now>=S.hudNoticeUntil then return end
+  local c=try(ac.getCar,0)
+  local ss=ui.windowSize()
+  local u=math.min(ss.x/1920,ss.y/1080)
+  local x,y=ss.x/2-250*u,130*u
+  box(x,y,500*u,79*u,night) box(x,y,500*u,3*u,gold)
+  drawText('KCR TV 3.1  /  DIAGNÓSTICO J',16*u,x+10*u,y+8*u,gold)
+  drawText('TU SLOT: CAR_'..tostring(c and slotOf(c,0) or '?')..'   /   HUD '..(S.hud and isHudClient() and 'VISIBLE' or (next(CONFIG.hudSlots) and not isHudClient() and 'NO AUTORIZADO' or 'OCULTO')),15*u,x+10*u,y+31*u,COL.white())
+  fit('HUD SLOTS: '..slotsText(CONFIG.hudSlots),13*u,x+10*u,y+54*u,480*u,COL.dim())
+end
+
+if ac.log then pcall(ac.log,'KCR TV 3.1 | local CAR_'..tostring(slotOf(c,0))..' | HUD slots: '..slotsText(CONFIG.hudSlots)) end
+  if S.manualHudOverride then return end
+  if next(CONFIG.hudSlots)~=nil then S.hud=inList(CONFIG.hudSlots,slotOf(c,0))
+  elseif CONFIG.autoHudForSafetyCar and inList(CONFIG.safetyCarSlots,slotOf(c,0)) then S.hud=true end
 end
 
 local function validTime(ms)
@@ -1170,41 +1214,4 @@ local function updateTrack(sim, kind, laps, timed)
     local cause=index and index>=0 and index<(sim.carsCount or 0) and try(ac.getCar,index)
     if waiting or (cause and (cause.isInPitlane or field(cause,'isInPit'))) then f=nil
     elseif cause then
-      local k=sectorIndex(cause.splinePosition or 0)
-      if not hz[k] then hz[k]=true hzList[#hzList+1]=k table.sort(hzList) end
-      local slot=slotOf(cause,index)
-      local cs=S.cars[index]
-      if not f[4] and state~='FCY' and state~='RedFlag' and state~='RedFlagFormation' and state~='Finished'
-          and cause.isConnected and cs and not inList(CONFIG.hiddenSlots,slot) and not inList(CONFIG.safetyCarSlots,slot) then
-        incidents[index]={who=cs.who,exact=true}
-      end
-    end
-  end
-  -- Con KCRLeague en Green o Yellow no hay periodo de Safety Car, aunque su coche este fuera de boxes
-  local scOff = S.kcr.state == 'Green' or S.kcr.state == 'Yellow'
-  local derivedFinish = kind == 'race' and laps and laps > 0 and not timed and leader >= laps
-  local derivedLast = kind == 'race' and laps and laps > 1 and not timed
-                      and leader >= laps - 1 and leader < laps
-
-  -- T.all: color con el que se marcan TODOS los sectores (bandera de pista completa).
-  -- Si es nil, solo se marcan los sectores con un coche parado (T.hz).
-  local T = { key = 'clear', text = 'TRACK CLEAR', color = 'green', hz = hz, sc = sc, all = nil }
-  if state=='RedFlag' or state=='RedFlagFormation' then
-    T.key,T.text,T.color,T.all='red','BANDERA ROJA','red','red'
-  elseif state=='Finished' then
-    T.key,T.text,T.color='chequered','FINAL','chequered'
-  elseif f and f[3] == 'red' then
-    T.key, T.text, T.color = 'red', f[2], 'red'
-    if f[4] then T.all = 'red' end
-  elseif state=='SafetyCar' then
-    T.key,T.text,T.color,T.all='sc',TV.scIn and 'SC IN THIS LAP' or 'SAFETY CAR','orange','orange'
-  elseif state=='FCY' then
-    T.key,T.text,T.color,T.all='fcy','FCY  /  LIMITADOR','yellow','yellow'
-  elseif state=='Yellow' then
-    T.key,T.text,T.color,T.all='yellow','AMARILLA GENERAL','yellow','yellow'
-  elseif waiting then
-    T.key,T.text='grid',state=='Formation' and 'FORMACIÓN' or state=='RollingStart' and 'SALIDA LANZADA' or 'ESPERA'
-  elseif sc.active and not scOff and not state then
-    T.key, T.text, T.color, T.all = 'sc', 'SAFETY CAR', 'orange', 'orange'
-  elseif (f and f[3] == 'chequered') or (derivedFinish and not f) then
-    T.key, T.... (Tiempo restante: 107 KB)
+      local k=sectorIndex(cause.s... (Tiempo restante: 109 KB)
