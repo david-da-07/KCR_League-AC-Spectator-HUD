@@ -253,12 +253,12 @@ local function drawHudNotice()
   local u=math.min(ss.x/1920,ss.y/1080)
   local x,y=ss.x/2-250*u,130*u
   box(x,y,500*u,79*u,night) box(x,y,500*u,3*u,gold)
-  drawText('KCR TV 3.1  /  DIAGNÓSTICO J',16*u,x+10*u,y+8*u,gold)
+  drawText('KCR TV 3.2  /  DIAGNÓSTICO J',16*u,x+10*u,y+8*u,gold)
   drawText('TU SLOT: CAR_'..tostring(c and slotOf(c,0) or '?')..'   /   HUD '..(S.hud and isHudClient() and 'VISIBLE' or (next(CONFIG.hudSlots) and not isHudClient() and 'NO AUTORIZADO' or 'OCULTO')),15*u,x+10*u,y+31*u,COL.white())
   fit('HUD SLOTS: '..slotsText(CONFIG.hudSlots),13*u,x+10*u,y+54*u,480*u,COL.dim())
 end
 
-if ac.log then pcall(ac.log,'KCR TV 3.1 | local CAR_'..tostring(slotOf(c,0))..' | HUD slots: '..slotsText(CONFIG.hudSlots)) end
+if ac.log then pcall(ac.log,'KCR TV 3.2 | local CAR_'..tostring(slotOf(c,0))..' | HUD slots: '..slotsText(CONFIG.hudSlots)) end
   if S.manualHudOverride then return end
   if next(CONFIG.hudSlots)~=nil then S.hud=inList(CONFIG.hudSlots,slotOf(c,0))
   elseif CONFIG.autoHudForSafetyCar and inList(CONFIG.safetyCarSlots,slotOf(c,0)) then S.hud=true end
@@ -460,7 +460,31 @@ local function ackLayout()
   return {ac.StructItem.key('KCR_TV_ACK_01'), slot=ac.StructItem.int32()}
 end
 
-TV.link={rx=0,acks={},lastRx=-100}
+-- Explicit cross-script namespace (CSP ac.SharedNamespace.Shared).
+local function sharedNamespace()
+  return field(field(ac,'SharedNamespace'),'Shared') or 'shared'
+end
+local function relayLayout()
+  return {ac.StructItem.key('KCR_TV_MONITOR_RELAY_01'),
+    seq=ac.StructItem.int32(), epoch=ac.StructItem.int32(), clock=ac.StructItem.string(128),
+    penalties=ac.StructItem.string(16384)}
+end
+
+local function relayNow()
+  local m=TV.monitorRelay
+  if not m then return nil end
+  local seq=tonumber(field(m,'seq'))
+  if not seq or seq<=0 then return nil end
+  if TV.relaySeq~=seq then TV.relaySeq=seq TV.relaySeen=S.now end
+  if not TV.relaySeen or S.now-TV.relaySeen>=2.5 then return nil end
+  return tonumber(field(m,'epoch'))
+end
+local function wallNow()
+  local ok,value=pcall(function() return os.time() end)
+  if ok and tonumber(value) then return tonumber(value) end
+  return relayNow()
+end
+TV.link={rx=0,raw=0,sharedRx=0,acks={},lastRx=-100}
 local function decodePacket(m,slot,name)
   local g=tonumber(field(m,'gear'))
   return {t=S.now,slot=slot,name=name,
@@ -468,7 +492,8 @@ local function decodePacket(m,slot,name)
     gear=g and g>=-1 and g<=12 and g or nil,
     tyres={number(field(m,'w0'),1),number(field(m,'w1'),1),number(field(m,'w2'),1),number(field(m,'w3'),1)}}
 end
-local function receiveTV(src,m)
+local function receiveTV(src,m,route)
+  TV.link.raw=TV.link.raw+1
   if not src or not m or field(src,'isConnected')==false or not isHudClient() then return end
   local sim=try(ac.getSim)
   if not sim then return end
@@ -487,24 +512,37 @@ local function receiveTV(src,m)
   if not c or i==nil or field(c,'isConnected')==false then return end
   local actualSlot=tonumber(field(c,'sessionID')) or i
   TV.remote[i]=decodePacket(m,actualSlot,try(ac.getDriverName,i))
+  TV.remote[i].route=route
   TV.link.rx=TV.link.rx+1 TV.link.lastRx=S.now
+  if route=='shared' then TV.link.sharedRx=TV.link.sharedRx+1 end
   -- ACK dirigido al piloto, como máximo una vez por segundo.
-  if TV.ack and slot~=nil and S.now-(TV.link.acks[slot] or -100)>=1 then
-    TV.link.acks[slot]=S.now
-    pcall(TV.ack,{slot=slot},false,slot)
+  local ack=route=='shared' and TV.sharedAck or TV.ack
+  local key=tostring(slot)..':'..tostring(route)
+  if ack and slot~=nil and S.now-(TV.link.acks[key] or -100)>=1 then
+    TV.link.acks[key]=S.now
+    pcall(ack,{slot=slot},false,slot)
   end
 end
 local function listenTV()
   TV.retry=S.now+3
   if not TV.channel then
-    local ok,result=pcall(function() return ac.OnlineEvent(schema(),receiveTV) end)
+    local ok,result=pcall(function() return ac.OnlineEvent(schema(),function(src,m) receiveTV(src,m,'legacy') end) end)
     if ok then TV.channel=result else TV.link.error=tostring(result) end
   end
   if not TV.ack then
     pcall(function() TV.ack=ac.OnlineEvent(ackLayout(),function() end) end)
   end
+  if not TV.sharedChannel then
+    pcall(function() TV.sharedChannel=ac.OnlineEvent(schema(),function(src,m) receiveTV(src,m,'shared') end,sharedNamespace()) end)
+  end
+  if not TV.sharedAck then
+    pcall(function() TV.sharedAck=ac.OnlineEvent(ackLayout(),function() end,sharedNamespace()) end)
+  end
   if not TV.localShared then
-    pcall(function() TV.localShared=ac.connect(localLayout(),false) end)
+    pcall(function() TV.localShared=ac.connect(localLayout(),false,sharedNamespace()) end)
+  end
+  if not TV.monitorRelay then
+    pcall(function() TV.monitorRelay=ac.connect(relayLayout(),false,sharedNamespace()) end)
   end
 end
 listenTV()
@@ -538,7 +576,7 @@ local function readings(r)
   if packet then
     for _,key in ipairs({'fuel','gear','gas','brake','t'}) do if packet[key]~=nil then data[key]=packet[key] end end
     for j=1,4 do if packet.tyres[j]~=nil then data.tyres[j]=packet.tyres[j] end end
-    data.localBridge=packet.localBridge
+    data.localBridge=packet.localBridge data.route=packet.route
   end
   data.complete=data.fuel~=nil and data.tyres[1]~=nil and data.tyres[2]~=nil and data.tyres[3]~=nil and data.tyres[4]~=nil
   return data
@@ -601,7 +639,7 @@ end
 
 local function resetAll()
   TV.remote,TV.scIn={},false
-  TV.link.rx=0 TV.link.acks={} TV.link.lastRx=-100 TV.localSeq=nil TV.localSeen=nil
+  TV.link.rx=0 TV.link.raw=0 TV.link.sharedRx=0 TV.link.acks={} TV.link.lastRx=-100 TV.localSeq=nil TV.localSeen=nil
   TV.full,TV.fast,TV.clock,TV.old,TV.nextRead=false,nil,nil,{},0
   TV.director = nil
   if PRO.reset then PRO.reset() end
@@ -1295,9 +1333,13 @@ local function syncClock()
   if S.now<(TV.nextRead or 0) then return end
   TV.nextRead=S.now+.25
   TV.clock=nil
-  for _,p in ipairs(paths) do
-    local stamp,mode,left,total,done,running,finish=(readFile(p) or ''):match('^(%d+) (%a+) (%d+) (%d+) (%d+) (%d) (%d)$')
-    if stamp and os and os.time and math.abs(os.time()-tonumber(stamp)/1000)<3 then
+  local sources={}
+  local relayText=relayNow() and field(TV.monitorRelay,'clock')
+  if type(relayText)=='string' and relayText~='' then sources[#sources+1]=relayText end
+  for _,p in ipairs(paths) do local raw=readFile(p) if raw then sources[#sources+1]=raw end end
+  for _,raw in ipairs(sources) do
+    local stamp,mode,left,total,done,running,finish=raw:match('^(%d+) (%a+) (%d+) (%d+) (%d+) (%d) (%d)$')
+    if stamp and wallNow() and math.abs(wallNow()-tonumber(stamp)/1000)<3 then
       TV.clock={mode=mode,left=tonumber(left),total=tonumber(total),done=tonumber(done),paused=running=='0',finish=finish=='1'}
       return
     end
@@ -1348,7 +1390,7 @@ function script.update(dt)
     end
     local kind, laps, timed = sessionInfo(sim)
     updateTrack(sim, kind, laps, timed)
-    if (not TV.channel or not TV.ack or not TV.localShared) and S.now>=(TV.retry or 0) then listenTV() end
+    if (not TV.channel or not TV.ack or not TV.sharedChannel or not TV.sharedAck or not TV.localShared or not TV.monitorRelay) and S.now>=(TV.retry or 0) then listenTV() end
     if kind=='race' and not sim.isReplayActive then pcall(syncClock) else TV.clock=nil end
     checkFastest(sim,kind)
     local okIds, errIds = pcall(updateDriverIds, sim)
@@ -2084,9 +2126,11 @@ local function television(rows,k,kind,len,W,H,u)
   label(TV.auto and 'KCR   /   TV AUTO' or 'KCR   /   TV',13,12,163,gold)
   label(dist,13,218,163,COL.dim())
   local linkText
-  if data.complete then linkText=data.localBridge and 'TV LINK LOCAL' or (data.t and 'TELEMETRÍA KCR' or 'DATOS CSP')
+  if data.complete then linkText=data.localBridge and 'TV LINK LOCAL' or (data.t and (data.route=='shared' and 'TELEMETRÍA KCR SHARED' or 'TELEMETRÍA KCR') or 'DATOS CSP')
   elseif data.t or data.fuel or next(data.tyres) then linkText='DATOS PARCIALES'
-  elseif TV.link.rx==0 then linkText=TV.channel and 'TV LINK: 0 PAQUETES' or 'TV LINK: SIN RECEPTOR CSP'
+  elseif TV.link.rx==0 then
+    if TV.link.raw>0 then linkText='TV LINK: PAQUETES SIN PILOTO'
+    else linkText=(TV.channel or TV.sharedChannel) and 'TV LINK: 0 PAQUETES' or 'TV LINK: SIN RECEPTOR CSP' end
   else linkText='TV LINK: SIN DATOS DE ESTE PILOTO' end
   drawTextRight(linkText,12*u,x+777*u,y+163*u,gold)
   orderBox(rows,k,kind,len,W,H,u)
@@ -3466,10 +3510,13 @@ function PRO.penaltyRead(kind)
   pcall(function() table.insert(files,1,ac.getFolder(ac.FolderID.Root)..'/apps/lua/KCRTV/kcr_penalties.txt') end)
   pcall(function() table.insert(files,1,ac.getFolder(ac.FolderID.ScriptOrigin)..'/kcr_penalties.txt') end)
   local expected=kind=='race' and 'Race' or kind=='qualy' and 'Qualifying' or 'Practice'
-  if not os or not os.time then return end
-  local now=os.time()
-  for _,p in ipairs(files) do
-    local txt=readFile(p)
+  local now=wallNow()
+  if not now then return end
+  local sources={}
+  local relayText=relayNow() and field(TV.monitorRelay,'penalties')
+  if type(relayText)=='string' and relayText~='' then sources[#sources+1]=relayText end
+  for _,p in ipairs(files) do local raw=readFile(p) if raw then sources[#sources+1]=raw end end
+  for _,txt in ipairs(sources) do
     if txt and #txt<64000 then
       local stamp,session,serial=txt:match('^(%d+)\t([^\t\r\n]+)\t(%d+)')
       if stamp and session==expected and math.abs(now-tonumber(stamp)/1000)<3 then
@@ -3633,7 +3680,7 @@ local function drawSlotDebug()
   end
 end
 
-if ac.log then pcall(ac.log,'KCR TV 3.1 cargado / J muestra u oculta HUD') end
+if ac.log then pcall(ac.log,'KCR TV 3.2 cargado / J muestra u oculta HUD') end
 function script.drawUI(dt)
   local ok, err = pcall(function()
     local k1 = ui.KeyIndex and ui.KeyIndex[CONFIG.keyToggleMode]
