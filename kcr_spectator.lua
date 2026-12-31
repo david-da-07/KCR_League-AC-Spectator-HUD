@@ -248,7 +248,7 @@ local function initAutoHud()
   S.hudAutoInitialized=true
   -- Aviso breve independiente del permiso de HUD para comprobar el slot real.
 
-if ac.log then pcall(ac.log,'KCR TV 3.4.1 | local CAR_'..tostring(slotOf(c,0))..' | HUD slots: '..slotsText(CONFIG.hudSlots)) end
+if ac.log then pcall(ac.log,'KCR TV 3.4.3 | local CAR_'..tostring(slotOf(c,0))..' | HUD slots: '..slotsText(CONFIG.hudSlots)) end
   if S.manualHudOverride then return end
   if next(CONFIG.hudSlots)~=nil then S.hud=inList(CONFIG.hudSlots,slotOf(c,0))
   elseif CONFIG.autoHudForSafetyCar and inList(CONFIG.safetyCarSlots,slotOf(c,0)) then S.hud=true end
@@ -1204,7 +1204,12 @@ end
 local function updateTrack(sim, kind, laps, timed)
   local sc = { present = false, active = false }
   local hz, hzList, incidents = {}, {}, {}
-  local movers, leader = 0, 0
+  local leader = 0
+  local state=S.kcr.state
+  -- Idle es el estado normal de Dirección en libres/cuali. Solo es espera en carrera.
+  local waiting=kind=='race' and (KCR_FRESH[state] or state=='RollingStart' or (not state and field(sim,'isSessionStarted')==false))
+  local neutral=state=='SafetyCar' or state=='FCY' or state=='Yellow' or state=='RedFlag' or state=='RedFlagFormation' or state=='Finished'
+  local activeSession=not waiting and not neutral and (kind~='race' or state=='Green' or field(sim,'isSessionStarted')==true)
   for i = 0, (sim.carsCount or 0) - 1 do
     local car = ac.getCar(i)
     if car and car.isConnected then
@@ -1217,17 +1222,19 @@ local function updateTrack(sim, kind, laps, timed)
         local v = car.speedKmh or 0
         local prog = raceProgress(cs)
         if cs.total and prog > leader then leader = prog end
-        if car.isInPitlane or field(car,'isInPit') or KCR_FRESH[S.kcr.state] or S.kcr.state=='RollingStart' then
+        local sp=tonumber(field(car,'splinePosition'))
+        if car.isInPitlane or field(car,'isInPit') or waiting or neutral or not sp or sp<0 or sp>1 then
           cs.wasMoving = false
           cs.stopT = nil
-        elseif v > 40 then
-          movers = movers + 1
+        elseif v >= 15 then
           cs.wasMoving = true
           cs.stopT = nil
-        elseif v < CONFIG.stoppedSpeedKmh and cs.wasMoving then
+        elseif v < CONFIG.stoppedSpeedKmh and (cs.wasMoving or activeSession) then
+          -- A stopped car is a sector hazard even if it is the ONLY racing car.
+          -- A valid active-session position also handles late-joining spectators.
           cs.stopT = cs.stopT or S.now
           if S.now - cs.stopT >= CONFIG.stoppedSeconds then
-            local k = sectorIndex(car.splinePosition or 0)
+            local k = sectorIndex(sp)
             if not hz[k] then hz[k] = true hzList[#hzList + 1] = k end
             incidents[i] = {who=cs.who, exact=false}
           end
@@ -1238,12 +1245,8 @@ local function updateTrack(sim, kind, laps, timed)
     end
   end
   table.sort(hzList)
-  -- sin coches rodando (bandera roja, final de sesion, parrilla) no hay peligro local que avisar
-  if movers == 0 then hz, hzList, incidents = {}, {}, {} end
-
+  -- No borrar un peligro porque no haya otro piloto circulando.
   local f = simFlag(sim)
-  local state=S.kcr.state
-  local waiting=KCR_FRESH[state] or state=='RollingStart' or (not state and field(sim,'isSessionStarted')==false)
   if waiting then hz,hzList,incidents={},{},{} end
   -- En SC/FCY o roja no confundimos coches ralentizados por Dirección con accidentes.
   if state=='SafetyCar' or state=='FCY' or state=='Yellow' or state=='RedFlag' or state=='RedFlagFormation' or state=='Finished' then incidents={} end
@@ -2090,14 +2093,7 @@ local function drawRecord(rows,W,u)
   drawText('VR',16*u,x+10*u,y+5*u,COL.white())
   fit(f.name,16*u,x+55*u,y+5*u,226*u,COL.white())
   drawTextRight(fmtLap(f.ms),18*u,x+399*u,y+4*u,COL.purple())
-  local age=S.now-f.t
-  if age>=6 then return end
-  x,y=W/2-208*u,(142-14*math.max(0,1-age*4,(age-5.75)*4))*u
-  box(x,y,416*u,70*u,night)
-  box(x,y,416*u,27*u,violet)
-  drawTextCenter('VUELTA RÁPIDA DE CARRERA',16*u,W/2,y+3*u,COL.white())
-  fit('#'..f.num..'   '..f.name,21*u,x+13*u,y+33*u,248*u,COL.white())
-  drawTextRight(fmtLap(f.ms),24*u,x+403*u,y+31*u,COL.purple())
+
 end
 -- Compact telemetry: exact same source as the full information panel.
 function TV.drawCompact(rows,k,W,H,u)
@@ -2946,6 +2942,7 @@ PRO.reset=function()
   PRO.hist={} PRO.pits={} PRO.order={} PRO.pending={} PRO.events={} PRO.frames={}
   PRO.path={} PRO.next=0 PRO.nextPos=0 PRO.lastEvent=nil PRO.replay=nil PRO.capture=nil
   PRO.class=nil PRO.incidents={} PRO.lastKind=nil PRO.lastCut=nil PRO.lastFrame=nil
+  PRO.noticeQueue={} PRO.noticeActive=nil PRO.noticeSerial=0 PRO.fastNoticeKey=nil
 end
 PRO.reset()
 function PRO.classOf(r)
@@ -2997,6 +2994,7 @@ function PRO.emit(kind,a,b,extra)
     ai=a and rowWho(a),bi=b and rowWho(b),extra=extra or ''}
   PRO.events[#PRO.events+1]=e
   while #PRO.events>8 do table.remove(PRO.events,1) end
+  if PRO.lastKind=='race' and PRO.noticeAdd then e.noticeClass='event' PRO.noticeAdd(e) end
   if kind=='ADELANTAMIENTO' or kind=='INCIDENTE' then
     local frames={}
     for _,f in ipairs(PRO.frames) do if S.now-f.t<=7 then frames[#frames+1]=f end end
@@ -3576,8 +3574,9 @@ function PRO.penaltyRead(kind)
         PRO.penaltySource='KCR'
         for line in txt:gmatch('[^\r\n]+') do
           local id,t,seq,cat,name,label,reason,lap=line:match('^([^\t]+)\t(%d+)\t(%d+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]*)\t(%d+)$')
-          if id and seq==serial and math.abs(now-tonumber(t)/1000)<12 and ((kind=='race' and cat=='SANCIÓN') or (kind~='race' and cat=='OFFTRACK')) then
-            PRO.penaltyAdd({id='kcr:'..id,kind=cat,name=name,label=label,reason=reason,lap=tonumber(lap),source='KCR'})
+          if id and seq==serial and math.abs(now-tonumber(t)/1000)<12 and ((kind=='race' and (cat=='SANCIÓN' or cat=='CUT' or cat=='INCIDENCIA' or cat=='REVISIÓN' or cat=='AVISO')) or (kind~='race' and cat=='OFFTRACK')) then
+            local e={id='kcr:'..id,kind=cat,name=name,label=label,reason=reason,lap=tonumber(lap),source='KCR'}
+            if kind=='race' then PRO.raceOfficial(e) else PRO.penaltyAdd(e) end
           end
         end
         return
@@ -3589,7 +3588,7 @@ end
 function PRO.penaltySample(rows,sim,kind)
   if field(sim,'isReplayActive') then return end
   PRO.penaltyRead(kind)
-  if kind=='race' then return end -- CUT nunca genera banner en carrera.
+  if kind=='race' then return end -- Solo CUT oficiales KCR, no cada cut local de AC.
   for _,r in ipairs(rows) do
     local c=r.car local id=rowWho(r)
     local lc=tonumber(field(c,'lapCount')) or 0
@@ -3632,6 +3631,123 @@ function PRO.drawPenalty(W,H,u,kind)
   return true
 end
 
+-- One central race announcement every five seconds, independent of other HUD data.
+-- Sports priorities: Stop & Go / DQ > DT > time sanctions > incidents/reviews > warnings > normal events > official CUT.
+function PRO.noticeSeverity(e)
+  if e.noticeClass=='record' then return 20 end
+  if e.noticeClass=='event' then
+    if e.kind=='INCIDENTE' then return 50 end
+    return 20
+  end
+  local t=tostring(e.label or ''):upper()
+  if e.kind=='CUT' or t:find('CUT',1,true) or t:find('VUELTA INVALIDADA',1,true) then return 10 end
+  if e.kind=='SANCIÓN' then
+    if t:find('STOP',1,true) or t:find('DESCALIFIC',1,true) or t:find('BANDERA NEGRA',1,true) or t:find('DQ',1,true) then return 100 end
+    if t:find('DRIVE',1,true) or t:find('DT',1,true) then return 90 end
+    local sec=tonumber(t:match('%+%s*(%d+)'))
+    if sec then return 65+math.min(24,sec) end
+    return 60
+  end
+  if e.kind=='INCIDENCIA' then return 50 end
+  if e.kind=='REVISIÓN' then return 45 end
+  if e.kind=='AVISO' then return 30 end
+  return 20
+end
+function PRO.noticeRank(e,rows)
+  local function norm(n) return tostring(n or ''):lower():gsub('^%s+',''):gsub('%s+$','') end
+  local name=norm(e.name or e.a)
+  local other=norm(e.b)
+  local found=nil
+  for k,r in ipairs(rows or {}) do
+    local d=norm(r.info and r.info.name)
+    local acname=norm(try(ac.getDriverName,r.i))
+    if (e.ai and rowWho(r)==e.ai) or (e.bi and rowWho(r)==e.bi) or
+        (name~='' and (name==d or name==acname)) or (other~='' and (other==d or other==acname)) then
+      found=math.min(found or k,k)
+    end
+  end
+  return found or e.rank or 10000
+end
+function PRO.noticeAdd(e)
+  if not PRO.eventsOn then return end
+  PRO.noticeSerial=(PRO.noticeSerial or 0)+1
+  e.order=PRO.noticeSerial e.at=S.now
+  e.severity=PRO.noticeSeverity(e)
+  local q=PRO.noticeQueue
+  q[#q+1]=e
+  if #q>128 then
+    -- Keep severe notices if the queue fills, rather than deleting the oldest major sanction.
+    local worst=1
+    for i=2,#q do
+      if q[i].severity<q[worst].severity or (q[i].severity==q[worst].severity and q[i].order>q[worst].order) then worst=i end
+    end
+    table.remove(q,worst)
+  end
+end
+function PRO.raceOfficial(e)
+  if not e or not e.id or PRO.penaltySeen[e.id] then return end
+  PRO.penaltySeen[e.id]=S.now
+  e.noticeClass='official'
+  PRO.noticeAdd(e)
+end
+function PRO.noticeFast(f)
+  if not f then return end
+  local key=tostring(f.who)..':'..tostring(f.ms)..':'..tostring(f.t)
+  if key==PRO.fastNoticeKey then return end
+  PRO.fastNoticeKey=key
+  PRO.noticeAdd({noticeClass='record',kind='VUELTA RÁPIDA DE CARRERA',a=f.name,ai=f.who,num=f.num,ms=f.ms})
+end
+function PRO.nextNotice(rows)
+  if not PRO.eventsOn then PRO.noticeActive=nil PRO.noticeQueue={} return nil end
+  local active=PRO.noticeActive
+  if active and S.now<active.untilT then return active end
+  PRO.noticeActive=nil
+  local q=PRO.noticeQueue
+  if #q==0 then return nil end
+  -- Small initial collection window: simultaneous monitor/game notices compete by severity.
+  if not active and S.now-q[1].at<.25 then return nil end
+  local best=1
+  for i=2,#q do
+    local a,b=q[i],q[best]
+    local ar,br=PRO.noticeRank(a,rows),PRO.noticeRank(b,rows)
+    if a.severity>b.severity or (a.severity==b.severity and (ar<br or (ar==br and a.order<b.order))) then best=i end
+  end
+  local e=table.remove(q,best)
+  e.started=S.now e.untilT=S.now+5
+  PRO.noticeActive=e
+  return e
+end
+function PRO.drawRaceNotice(rows,W,H,u)
+  local e=PRO.nextNotice(rows)
+  if not e then return false end
+  local x,y,w=W/2-260*u,222*u,520*u
+  if e.noticeClass=='official' then
+    local accent=(e.kind=='SANCIÓN') and rgbm(1,.25,.16,1) or rgbm(1,.6,.08,1)
+    box(x,y,w,88*u,night) box(x,y,w,4*u,accent)
+    drawText('DIRECCIÓN DE CARRERA  /  '..e.kind,14*u,x+10*u,y+8*u,accent)
+    local rank=PRO.noticeRank(e,rows)
+    drawTextRight((rank<10000 and 'P'..rank..'  /  ' or '')..(e.source or 'KCR')..(e.lap and e.lap>0 and (' V'..e.lap) or ''),12*u,x+w-10*u,y+9*u,COL.dim())
+    fit(e.name,22*u,x+10*u,y+30*u,w-20*u,COL.white())
+    fit((e.label or '')..(e.reason and e.reason~='' and '  /  '..e.reason or ''),15*u,x+10*u,y+59*u,w-20*u,accent)
+  elseif e.noticeClass=='record' then
+    local violet=rgbm(.48,.08,.77,1)
+    box(x,y,w,70*u,night) box(x,y,w,3*u,violet)
+    drawText(e.kind,14*u,x+10*u,y+7*u,COL.purple())
+    fit('#'..tostring(e.num or '—')..'   '..tostring(e.a or '—'),21*u,x+12*u,y+31*u,w-150*u,COL.white())
+    drawTextRight(fmtLap(e.ms),24*u,x+w-12*u,y+31*u,COL.purple())
+  else
+    local accent=e.kind=='INCIDENTE' and COL.yellow() or gold
+    box(x,y,w,70*u,night) box(x,y,w,3*u,accent)
+    drawText(e.kind,14*u,x+10*u,y+7*u,accent)
+    drawTextRight(e.extra or '',12*u,x+w-10*u,y+8*u,COL.white())
+    fit((e.a or '—')..(e.b and e.b~='' and '  >  '..e.b or ''),20*u,x+10*u,y+31*u,w-20*u,COL.white())
+  end
+  if #PRO.noticeQueue>0 then
+    drawTextRight('+'..#PRO.noticeQueue..' AVISOS',10*u,x+w-10*u,y+(e.noticeClass=='official' and 90 or 72)*u,COL.dim())
+  end
+  return true
+end
+
 local function drawHud()
   local sim = ac.getSim()
   if not sim or not S.secStart then return end
@@ -3643,6 +3759,7 @@ local function drawHud()
   if #rows == 0 then
     S.tags={} S.hit={} PIP.pair=nil releasePip()
     drawTrackStatus(u,W)
+    if kind=='race' and not field(sim,'isReplayActive') then PRO.penaltyRead(kind) PRO.drawRaceNotice(rows,W,H,u) end
     box(24*u,60*u,410*u,64*u,night) box(24*u,60*u,410*u,3*u,gold)
     drawText('KCR  /  TV',18*u,34*u,69*u,gold)
     drawText('SIN PILOTOS VISIBLES',15*u,34*u,96*u,COL.white())
@@ -3673,7 +3790,9 @@ local function drawHud()
   local pipOK,pipErr=pcall(drawBattlePanel,displayRows,kind,u,H)
   if not pipOK then logOnce('Dibujo batalla: '..tostring(pipErr)) releasePip() end
   handleFocusInput(rows, focusIdx)
-  if not PRO.drawPenalty(W,H,u,kind) then PRO.drawEvent(W,H,u) end
+  if kind=='race' then
+    if not field(sim,'isReplayActive') then PRO.noticeFast(TV.fast) PRO.drawRaceNotice(rows,W,H,u) end
+  elseif not PRO.drawPenalty(W,H,u,kind) then PRO.drawEvent(W,H,u) end
   if kind=='race' then PRO.drawBattleInfo(rows,W,H,u,trackLen) end
 
   if S.toast and S.now - S.toast.t < 2.5 then
@@ -3743,12 +3862,12 @@ local function drawHudNotice()
   local u=math.min(ss.x/1920,ss.y/1080)
   local x,y=ss.x/2-250*u,130*u
   box(x,y,500*u,79*u,night) box(x,y,500*u,3*u,gold)
-  drawText('KCR TV 3.4.1  /  DIAGNÓSTICO J',16*u,x+10*u,y+8*u,gold)
+  drawText('KCR TV 3.4.3  /  DIAGNÓSTICO J',16*u,x+10*u,y+8*u,gold)
   drawText('TU SLOT: CAR_'..tostring(c and slotOf(c,0) or '?')..'   /   HUD '..(S.hud and isHudClient() and 'VISIBLE' or (next(CONFIG.hudSlots) and not isHudClient() and 'NO AUTORIZADO' or 'OCULTO')),15*u,x+10*u,y+31*u,COL.white())
   fit('HUD SLOTS: '..slotsText(CONFIG.hudSlots),13*u,x+10*u,y+54*u,480*u,COL.dim())
 end
 
-if ac.log then pcall(ac.log,'KCR TV 3.4.1 cargado / J muestra u oculta HUD') end
+if ac.log then pcall(ac.log,'KCR TV 3.4.3 cargado / J muestra u oculta HUD') end
 function script.drawUI(dt)
   local ok, err = pcall(function()
     local k1 = ui.KeyIndex and ui.KeyIndex[CONFIG.keyToggleMode]
