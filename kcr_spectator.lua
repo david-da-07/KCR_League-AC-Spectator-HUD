@@ -253,12 +253,12 @@ local function drawHudNotice()
   local u=math.min(ss.x/1920,ss.y/1080)
   local x,y=ss.x/2-250*u,130*u
   box(x,y,500*u,79*u,night) box(x,y,500*u,3*u,gold)
-  drawText('KCR TV 3.2  /  DIAGNÓSTICO J',16*u,x+10*u,y+8*u,gold)
+  drawText('KCR TV 3.3  /  DIAGNÓSTICO J',16*u,x+10*u,y+8*u,gold)
   drawText('TU SLOT: CAR_'..tostring(c and slotOf(c,0) or '?')..'   /   HUD '..(S.hud and isHudClient() and 'VISIBLE' or (next(CONFIG.hudSlots) and not isHudClient() and 'NO AUTORIZADO' or 'OCULTO')),15*u,x+10*u,y+31*u,COL.white())
   fit('HUD SLOTS: '..slotsText(CONFIG.hudSlots),13*u,x+10*u,y+54*u,480*u,COL.dim())
 end
 
-if ac.log then pcall(ac.log,'KCR TV 3.2 | local CAR_'..tostring(slotOf(c,0))..' | HUD slots: '..slotsText(CONFIG.hudSlots)) end
+if ac.log then pcall(ac.log,'KCR TV 3.3 | local CAR_'..tostring(slotOf(c,0))..' | HUD slots: '..slotsText(CONFIG.hudSlots)) end
   if S.manualHudOverride then return end
   if next(CONFIG.hudSlots)~=nil then S.hud=inList(CONFIG.hudSlots,slotOf(c,0))
   elseif CONFIG.autoHudForSafetyCar and inList(CONFIG.safetyCarSlots,slotOf(c,0)) then S.hud=true end
@@ -413,9 +413,11 @@ pcall(function()
     tint = ac.StructItem.int32(),
     type = ac.StructItem.string(16),
   }, function(sender, m)
+    -- Only the authoritative server can supply a sporting state.
+    if sender~=nil and sender.index and sender.index>=0 then return end
     if m and type(m.state) == 'string' and m.state ~= '' then
       local q = S.kcr.pending
-      q[#q + 1] = { m.state, S.now, m.msg or '', m.code or '' }
+      q[#q + 1] = { m.state, S.now, m.msg or '', m.code or '', m.type=='race_control' and m.ptype or '' }
       if #q > 16 then table.remove(q, 1) end
     end
   end)
@@ -587,7 +589,14 @@ local function raceBase(cs)
   return (cs.total or 0) - sp + (sp > 0.5 and 1 or 0)   -- la meta mas cercana por delante (parrilla) o por detras
 end
 
-local function kcrOnState(ns, t, msg, code)
+local function kcrOnState(ns, t, msg, code, mode)
+  -- 1.10.7 uses the same sporting state Yellow for ordinary yellow and FCY.
+  -- Updated server transmits an explicit FCY/YELLOW marker without changing the CSP layout.
+  if ns=='Yellow' then
+    local legacy=(msg or ''):upper():find('FULL COURSE YELLOW',1,true)==1
+    if mode=='FCY' or code=='fcy' or (mode~='YELLOW' and code=='yellow' and legacy) then ns='FCY'
+    elseif mode~='YELLOW' and code~='yellow' and code~='monitor' and S.kcr.state=='FCY' then ns='FCY' end
+  end
   if ns~='SafetyCar' then TV.scIn=false
   elseif code=='safety_car' then
     local txt=msg:upper()
@@ -641,6 +650,7 @@ local function resetAll()
   TV.remote,TV.scIn={},false
   TV.link.rx=0 TV.link.raw=0 TV.link.sharedRx=0 TV.link.acks={} TV.link.lastRx=-100 TV.localSeq=nil TV.localSeen=nil
   TV.full,TV.fast,TV.clock,TV.old,TV.nextRead=false,nil,nil,{},0
+  TV.stateEventAt=nil
   TV.director = nil
   if PRO.reset then PRO.reset() end
   if PRO.penaltyReset then PRO.penaltyReset() end
@@ -1246,7 +1256,7 @@ local function updateTrack(sim, kind, laps, timed)
   local waiting=KCR_FRESH[state] or state=='RollingStart' or (not state and field(sim,'isSessionStarted')==false)
   if waiting then hz,hzList,incidents={},{},{} end
   -- En SC/FCY o roja no confundimos coches ralentizados por Dirección con accidentes.
-  if state=='SafetyCar' or state=='FCY' or state=='RedFlag' or state=='RedFlagFormation' or state=='Finished' then incidents={} end
+  if state=='SafetyCar' or state=='FCY' or state=='Yellow' or state=='RedFlag' or state=='RedFlagFormation' or state=='Finished' then incidents={} end
   if f and f[3]=='yellow' then
     local index=tonumber(field(sim,'raceFlagCause'))
     local cause=index and index>=0 and index<(sim.carsCount or 0) and try(ac.getCar,index)
@@ -1256,14 +1266,14 @@ local function updateTrack(sim, kind, laps, timed)
       if not hz[k] then hz[k]=true hzList[#hzList+1]=k table.sort(hzList) end
       local slot=slotOf(cause,index)
       local cs=S.cars[index]
-      if not f[4] and state~='FCY' and state~='RedFlag' and state~='RedFlagFormation' and state~='Finished'
+      if not f[4] and state~='FCY' and state~='Yellow' and state~='RedFlag' and state~='RedFlagFormation' and state~='Finished'
           and cause.isConnected and cs and not inList(CONFIG.hiddenSlots,slot) and not inList(CONFIG.safetyCarSlots,slot) then
         incidents[index]={who=cs.who,exact=true}
       end
     end
   end
   -- Con KCRLeague en Green o Yellow no hay periodo de Safety Car, aunque su coche este fuera de boxes
-  local scOff = S.kcr.state == 'Green' or S.kcr.state == 'Yellow'
+  local scOff = S.kcr.state == 'Green' or S.kcr.state == 'FCY' or S.kcr.state == 'Yellow'
   local derivedFinish = kind == 'race' and laps and laps > 0 and not timed and leader >= laps
   local derivedLast = kind == 'race' and laps and laps > 1 and not timed
                       and leader >= laps - 1 and leader < laps
@@ -1281,7 +1291,9 @@ local function updateTrack(sim, kind, laps, timed)
   elseif state=='SafetyCar' then
     T.key,T.text,T.color,T.all='sc',TV.scIn and 'SC IN THIS LAP' or 'SAFETY CAR','orange','orange'
   elseif state=='FCY' then
-    T.key,T.text,T.color,T.all='fcy','FCY  /  LIMITADOR','yellow','yellow'
+    T.key,T.text,T.color,T.all='fcy','FCY / FULL COURSE YELLOW','yellow','yellow'
+    local v=tonumber(field(sim,'pitsSpeedLimit'))
+    T.detail=(v and v>=20 and v<=150 and ('LIMITADOR '..math.floor(v+.5)..' KM/H') or 'LIMITADOR OBLIGATORIO')..'  /  NO ADELANTAR'
   elseif state=='Yellow' then
     T.key,T.text,T.color,T.all='yellow','AMARILLA GENERAL','yellow','yellow'
   elseif waiting then
@@ -1329,7 +1341,7 @@ end
 local paths={'apps/lua/KCRTV/kcr_clock.txt','kcr_clock.txt'}
 pcall(function() table.insert(paths,1,ac.getFolder(ac.FolderID.Root)..'/apps/lua/KCRTV/kcr_clock.txt') end)
 pcall(function() table.insert(paths,1,ac.getFolder(ac.FolderID.ScriptOrigin)..'/kcr_clock.txt') end)
-local function syncClock()
+local function syncClock(kind)
   if S.now<(TV.nextRead or 0) then return end
   TV.nextRead=S.now+.25
   TV.clock=nil
@@ -1337,11 +1349,33 @@ local function syncClock()
   local relayText=relayNow() and field(TV.monitorRelay,'clock')
   if type(relayText)=='string' and relayText~='' then sources[#sources+1]=relayText end
   for _,p in ipairs(paths) do local raw=readFile(p) if raw then sources[#sources+1]=raw end end
+  local sessionKind={Race='race',Qualifying='qualy',Practice='practice'}
+  local official={Idle=true,Grid=true,Formation=true,RollingStart=true,Green=true,
+    Yellow=true,FCY=true,SafetyCar=true,RedFlag=true,RedFlagFormation=true,Finished=true}
+  local best=nil
   for _,raw in ipairs(sources) do
-    local stamp,mode,left,total,done,running,finish=raw:match('^(%d+) (%a+) (%d+) (%d+) (%d+) (%d) (%d)$')
-    if stamp and wallNow() and math.abs(wallNow()-tonumber(stamp)/1000)<3 then
-      TV.clock={mode=mode,left=tonumber(left),total=tonumber(total),done=tonumber(done),paused=running=='0',finish=finish=='1'}
-      return
+    local stamp,mode,left,total,done,running,finish,state,session,scIn=raw:match('^(%d+) (%a+) (%d+) (%d+) (%d+) (%d) (%d) (%a+) (%a+) (%d)$')
+    if not stamp then stamp,mode,left,total,done,running,finish=raw:match('^(%d+) (%a+) (%d+) (%d+) (%d+) (%d) (%d)$') end
+    local wall=wallNow()
+    if stamp and wall and math.abs(wall-tonumber(stamp)/1000)<3 and (not session or not kind or sessionKind[session]==kind) then
+      if not best or tonumber(stamp)>best.stamp then
+        best={stamp=tonumber(stamp),mode=mode,left=left,total=total,done=done,running=running,finish=finish,state=state,session=session,scIn=scIn}
+      end
+    end
+  end
+  if not best then return end
+  if best.mode=='time' or best.mode=='laps' then
+    TV.clock={mode=best.mode,left=tonumber(best.left),total=tonumber(best.total),done=tonumber(best.done),
+      paused=best.running=='0',finish=best.finish=='1'}
+  end
+  -- TCP monitor snapshot is an independent, fresh authoritative fallback. Do not
+  -- overwrite a newly received native online order with a lagging snapshot.
+  local state=best.state
+  if official[state] then
+    local recently=TV.stateEventAt and S.now-TV.stateEventAt<1.5
+    if not recently or S.kcr.state==state then
+      if S.kcr.state~=state then kcrOnState(state,S.now,'','monitor') end
+      if state=='SafetyCar' and best.scIn~=nil then TV.scIn=best.scIn=='1' end
     end
   end
 end
@@ -1386,12 +1420,13 @@ function script.update(dt)
     local q = S.kcr.pending
     if #q > 0 then
       S.kcr.pending = {}
-      for _, ev in ipairs(q) do kcrOnState(ev[1],ev[2],ev[3],ev[4]) end
+      for _, ev in ipairs(q) do kcrOnState(ev[1],ev[2],ev[3],ev[4],ev[5]); TV.stateEventAt=S.now end
     end
     local kind, laps, timed = sessionInfo(sim)
-    updateTrack(sim, kind, laps, timed)
     if (not TV.channel or not TV.ack or not TV.sharedChannel or not TV.sharedAck or not TV.localShared or not TV.monitorRelay) and S.now>=(TV.retry or 0) then listenTV() end
-    if kind=='race' and not sim.isReplayActive then pcall(syncClock) else TV.clock=nil end
+    if not sim.isReplayActive then pcall(syncClock,kind) else TV.clock=nil end
+    if kind~='race' then TV.clock=nil end
+    updateTrack(sim, kind, laps, timed)
     checkFastest(sim,kind)
     local okIds, errIds = pcall(updateDriverIds, sim)
     if not okIds then S.ids.status = 'error: ' .. tostring(errIds) logOnce('listado de pilotos: ' .. tostring(errIds)) end
@@ -1520,7 +1555,7 @@ end
 local function secondaryBattle(rows,sim,kind,trackLen)
   if not PIP.enabled then return nil end
   local state=S.kcr.state
-  if state=='RedFlag' or state=='RedFlagFormation' or state=='SafetyCar' or state=='FCY' or state=='Finished'
+  if state=='RedFlag' or state=='RedFlagFormation' or state=='SafetyCar' or state=='FCY' or state=='Yellow' or state=='Finished'
      or (S.track and (S.track.key=='red' or S.track.key=='chequered' or S.track.key=='sc' or S.track.key=='fcy')) then return nil end
   if kind=='race' and (KCR_FRESH[state] or state=='RollingStart' or field(sim,'isSessionStarted')==false) then return nil end
   if #PIP.selected>0 then
@@ -2196,7 +2231,14 @@ local function drawTrackStatus(u,W)
   local font=(T.color=='green' and 28 or 34)*u
   local available=bw-(T.color=='chequered' and 2*bh*5/4+20*u or 55*u)
   while textWidth(T.text,font)>available and font>18*u do font=font-1*u end
-  drawTextCenter(T.text,font,W/2,y+(bh-font)/2-2*u,ink)
+  if T.key=='fcy' and T.detail then
+    drawTextCenter(T.text,math.min(font,30*u),W/2,y+15*u,ink)
+    local fs=18*u
+    while textWidth(T.detail,fs)>available and fs>11*u do fs=fs-1*u end
+    drawTextCenter(T.detail,fs,W/2,y+49*u,ink)
+  else
+    drawTextCenter(T.text,font,W/2,y+(bh-font)/2-2*u,ink)
+  end
 
   -- Sectores grandes, con etiqueta y contraste; la lógica de banderas no se modifica.
   local ALL={
@@ -2599,7 +2641,7 @@ local function updateDirector(rows,sim,kind,trackLen,focusIdx)
   if kind=='race' then
     local pit=PRO.pitCandidates(D,rows,permitted)
     if not target and permitted then
-      local allowBattle=state~='SafetyCar' and state~='FCY'
+      local allowBattle=state~='SafetyCar' and state~='FCY' and state~='Yellow'
         and (not S.track or (S.track.key~='red' and S.track.key~='chequered' and S.track.key~='sc' and S.track.key~='fcy'))
       local battle=allowBattle and bestBattle(rows,trackLen) or nil
       local finalLap=S.track and S.track.key=='white'
@@ -2616,8 +2658,8 @@ local function updateDirector(rows,sim,kind,trackLen,focusIdx)
   local polePick,launchPick,bestShot
   -- En libres/qualy los pilotos aún pueden cerrar una vuelta al caer la bandera
   -- a cuadros. No perder la última pole aunque el tiempo de sesión sea cero.
-  local timingPermitted=kind~='race' and state~='RedFlag' and state~='RedFlagFormation'
-    and (not S.track or S.track.key~='red')
+  local timingPermitted=kind~='race' and state~='RedFlag' and state~='RedFlagFormation' and state~='FCY' and state~='Yellow'
+    and (not S.track or (S.track.key~='red' and S.track.key~='fcy'))
   if timingPermitted and PRO.firstFlying then
     if permitted then launchPick=PRO.firstFlying(D,rows) end
     bestShot=PRO.newBestShot(D,rows)
@@ -3680,7 +3722,7 @@ local function drawSlotDebug()
   end
 end
 
-if ac.log then pcall(ac.log,'KCR TV 3.2 cargado / J muestra u oculta HUD') end
+if ac.log then pcall(ac.log,'KCR TV 3.3 cargado / J muestra u oculta HUD') end
 function script.drawUI(dt)
   local ok, err = pcall(function()
     local k1 = ui.KeyIndex and ui.KeyIndex[CONFIG.keyToggleMode]
