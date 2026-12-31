@@ -106,6 +106,7 @@ local CONFIG = {
   defaultMode = 'interval',      -- 'interval' | 'leader'
   nameFormat = 'surname',        -- 'surname' | 'tla' (3 letras) | 'full'
   keyToggleMode = 'F7',
+  keyTelemetry = 'M',          -- telemetría básica / completa (U conserva sectores en libres/cuali)
   keyToggleHud = 'J',           -- F8 es captura nativa de AC
   clickToFocus = true,          -- clic en una fila de la torre => seguir a ese piloto
   keyPrevCar = 'PageUp',        -- coche anterior de la torre (alternativa si no hay cursor)
@@ -246,19 +247,8 @@ local function initAutoHud()
   if not c or c.isConnected==false then return end
   S.hudAutoInitialized=true
   -- Aviso breve independiente del permiso de HUD para comprobar el slot real.
-local function drawHudNotice()
-  if not S.hudNoticeUntil or S.now>=S.hudNoticeUntil then return end
-  local c=try(ac.getCar,0)
-  local ss=ui.windowSize()
-  local u=math.min(ss.x/1920,ss.y/1080)
-  local x,y=ss.x/2-250*u,130*u
-  box(x,y,500*u,79*u,night) box(x,y,500*u,3*u,gold)
-  drawText('KCR TV 3.3  /  DIAGNÓSTICO J',16*u,x+10*u,y+8*u,gold)
-  drawText('TU SLOT: CAR_'..tostring(c and slotOf(c,0) or '?')..'   /   HUD '..(S.hud and isHudClient() and 'VISIBLE' or (next(CONFIG.hudSlots) and not isHudClient() and 'NO AUTORIZADO' or 'OCULTO')),15*u,x+10*u,y+31*u,COL.white())
-  fit('HUD SLOTS: '..slotsText(CONFIG.hudSlots),13*u,x+10*u,y+54*u,480*u,COL.dim())
-end
 
-if ac.log then pcall(ac.log,'KCR TV 3.3 | local CAR_'..tostring(slotOf(c,0))..' | HUD slots: '..slotsText(CONFIG.hudSlots)) end
+if ac.log then pcall(ac.log,'KCR TV 3.4 | local CAR_'..tostring(slotOf(c,0))..' | HUD slots: '..slotsText(CONFIG.hudSlots)) end
   if S.manualHudOverride then return end
   if next(CONFIG.hudSlots)~=nil then S.hud=inList(CONFIG.hudSlots,slotOf(c,0))
   elseif CONFIG.autoHudForSafetyCar and inList(CONFIG.safetyCarSlots,slotOf(c,0)) then S.hud=true end
@@ -425,7 +415,7 @@ pcall(function()
 end)
 
 -- El piloto decide si emite desde la app auxiliar. El espectador solo recibe.
-local TV = {remote={}, auto=false, full=false, next=0, hint='', untilT=0}
+local TV = {remote={}, auto=false, full=false, compact=false, next=0, hint='', untilT=0}
 local PIP={selected={},shots={},enabled=true,next=0}
 local PRO={eventsOn=true,statsOn=true,graph=false,panel=false,eco=false}
 local function releasePip()
@@ -1344,29 +1334,41 @@ pcall(function() table.insert(paths,1,ac.getFolder(ac.FolderID.ScriptOrigin)..'/
 local function syncClock(kind)
   if S.now<(TV.nextRead or 0) then return end
   TV.nextRead=S.now+.25
+  local cached=TV.clock
   TV.clock=nil
+  TV.clockStatus='SIN RELOJ KCR'
   local sources={}
   local relayText=relayNow() and field(TV.monitorRelay,'clock')
   if type(relayText)=='string' and relayText~='' then sources[#sources+1]=relayText end
   for _,p in ipairs(paths) do local raw=readFile(p) if raw then sources[#sources+1]=raw end end
-  local sessionKind={Race='race',Qualifying='qualy',Practice='practice'}
+  local sessionKind={race='race',qualifying='qualy',qualify='qualy',practice='practice'}
   local official={Idle=true,Grid=true,Formation=true,RollingStart=true,Green=true,
     Yellow=true,FCY=true,SafetyCar=true,RedFlag=true,RedFlagFormation=true,Finished=true}
   local best=nil
   for _,raw in ipairs(sources) do
-    local stamp,mode,left,total,done,running,finish,state,session,scIn=raw:match('^(%d+) (%a+) (%d+) (%d+) (%d+) (%d) (%d) (%a+) (%a+) (%d)$')
-    if not stamp then stamp,mode,left,total,done,running,finish=raw:match('^(%d+) (%a+) (%d+) (%d+) (%d+) (%d) (%d)$') end
+    raw=raw:gsub('^%s+',''):gsub('%s+$','')
+    local stamp,mode,left,total,done,running,finish,state,session,scIn=raw:match('^(%d+)%s+(%a+)%s+(%d+)%s+(%d+)%s+(%d+)%s+(%d)%s+(%d)%s+(%a+)%s+(%a+)%s+(%d)$')
+    if not stamp then stamp,mode,left,total,done,running,finish=raw:match('^(%d+)%s+(%a+)%s+(%d+)%s+(%d+)%s+(%d+)%s+(%d)%s+(%d)$') end
     local wall=wallNow()
-    if stamp and wall and math.abs(wall-tonumber(stamp)/1000)<3 and (not session or not kind or sessionKind[session]==kind) then
+    if stamp and wall and math.abs(wall-tonumber(stamp)/1000)<4 and (not session or not kind or sessionKind[session:lower()]==kind) then
       if not best or tonumber(stamp)>best.stamp then
         best={stamp=tonumber(stamp),mode=mode,left=left,total=total,done=done,running=running,finish=finish,state=state,session=session,scIn=scIn}
       end
     end
   end
-  if not best then return end
-  if best.mode=='time' or best.mode=='laps' then
+  if not best then
+    -- A temporary file lock must not erase the last fresh official snapshot.
+    local wall=wallNow()
+    if cached and cached.stamp and wall and math.abs(wall-cached.stamp/1000)<4 then
+      TV.clock=cached TV.clockStatus='RELOJ OFICIAL KCR'
+    end
+    return
+  end
+  TV.clockStatus='MONITOR SIN CRONOMETRAJE'
+  if best.mode=='time' or best.mode=='laps' or best.mode=='infinite' then
     TV.clock={mode=best.mode,left=tonumber(best.left),total=tonumber(best.total),done=tonumber(best.done),
-      paused=best.running=='0',finish=best.finish=='1'}
+      paused=best.running=='0',finish=best.finish=='1',stamp=best.stamp}
+    TV.clockStatus='RELOJ OFICIAL KCR'
   end
   -- TCP monitor snapshot is an independent, fresh authoritative fallback. Do not
   -- overwrite a newly received native online order with a lagging snapshot.
@@ -1425,7 +1427,6 @@ function script.update(dt)
     local kind, laps, timed = sessionInfo(sim)
     if (not TV.channel or not TV.ack or not TV.sharedChannel or not TV.sharedAck or not TV.localShared or not TV.monitorRelay) and S.now>=(TV.retry or 0) then listenTV() end
     if not sim.isReplayActive then pcall(syncClock,kind) else TV.clock=nil end
-    if kind~='race' then TV.clock=nil end
     updateTrack(sim, kind, laps, timed)
     checkFastest(sim,kind)
     local okIds, errIds = pcall(updateDriverIds, sim)
@@ -1686,8 +1687,8 @@ local function drawTower(rows, kind, sim, laps, timed, sess, u, focusIdx, trackL
     local c=TV.clock
     local left,paused
     if c then
-      lap=c.done+1
-      if c.mode=='time' then left=c.left paused=c.paused else laps=c.total end
+      lap=(c.done or 0)+1
+      if c.mode=='time' then left=c.left paused=c.paused elseif c.mode=='laps' then laps=c.total end
     elseif S.raceMinutes and raceElapsedMs() then
       left=math.max(0,S.raceMinutes*60000-raceElapsedMs())
       paused=not S.kcr.clock.running
@@ -1698,12 +1699,16 @@ local function drawTower(rows, kind, sim, laps, timed, sess, u, focusIdx, trackL
     title='VUELTA '..lap
     if left then title=title..'   '..fmtClock(math.ceil(left/1000)*1000)..(paused and '  II' or '')
     elseif laps and laps>0 then title=title..'/'..laps..'   RESTAN '..math.max(0,laps-lap+1)
-    else title=title..'   --:--' end
+    elseif c and c.mode=='infinite' then title=title..'   SIN LÍMITE'
+    else title=title..'   SIN RELOJ' end
     if (c and c.finish) or S.kcr.state=='Finished' or (not left and laps and laps>0 and lap>laps) then title='FINAL' end
-  elseif kind == 'qualy' then
-    title = 'QUALY  ' .. fmtClock(timeLeftMs(sim, sess))
   else
-    title = 'LIBRES  ' .. fmtClock(timeLeftMs(sim, sess))
+    local clock=TV.clock
+    local label=kind=='qualy' and 'QUALY  ' or 'LIBRES  '
+    if clock and clock.finish then title=label..'FINAL'
+    elseif clock and clock.mode=='time' then title=label..fmtClock(math.ceil(clock.left/1000)*1000)..(clock.paused and ' II' or '')
+    elseif clock and clock.mode=='infinite' then title=label..'SIN LÍMITE'
+    else title=label..fmtClock(timeLeftMs(sim,sess)) end
   end
   if PRO.class then title=PRO.class..' / '..title end
   drawText(title, (PRO.class and 13 or (kind=='race' and 17 or 19)) * u, x0 + 12 * u, y0 + 40 * u, COL.white())
@@ -1990,43 +1995,6 @@ end
 local function pct(v)
   return v and math.floor(v*100+.5)..'%' or '—'
 end
-local function delta(rows,k,ref,kind,length)
-  if k==1 then return 'LÍDER' end
-  local a,b=rows[ref],rows[k]
-  if kind~='race' then
-    if not a.best or not b.best then return '—' end
-    return fmtGap((b.best-a.best)/1000)
-  end
-  local sec,laps,estimate=raceGap(a,b,length)
-  if laps>=1 then return '+'..laps..' V' end
-  if not sec then return '—' end
-  if estimate then return string.format('~%.1f',sec) end
-  return fmtGap(sec)
-end
-local function orderBox(rows,k,kind,len,W,H,u)
-  local x,y=W-455*u,H-199*u
-  box(x,y,431*u,163*u,night)
-  box(x,y,431*u,3*u,gold)
-  drawText('POS     PILOTO',14*u,x+13*u,y+12*u,gold)
-  drawTextRight(kind=='race' and 'AL LÍDER' or 'MEJOR',14*u,x+317*u,y+12*u,gold)
-  drawTextRight('INTERVAL',14*u,x+417*u,y+12*u,gold)
-  for n=k-1,k+1 do
-    local r=rows[n]
-    local yy=y+(38+40*(n-k+1))*u
-    if n==k then box(x,yy,431*u,39*u,slate) box(x,yy,4*u,39*u,gold) end
-    if r then
-      local c=n==k and gold or COL.white()
-      drawText('P'..n,17*u,x+12*u,yy+8*u,c)
-      fit(r.info.name,17*u,x+58*u,yy+8*u,155*u,c)
-      local l=delta(rows,n,1,kind,len)
-      if kind~='race' and n==1 then l=r.best and fmtLap(r.best) or '—' end
-      drawTextRight(l,16*u,x+317*u,yy+9*u,c)
-      drawTextRight(n==1 and '—' or delta(rows,n,n-1,kind,len),16*u,x+417*u,yy+9*u,c)
-    else
-      drawText(n<1 and 'SIN PILOTO DELANTE' or 'SIN PILOTO DETRÁS',13*u,x+58*u,yy+11*u,COL.dim())
-    end
-  end
-end
 local function mini(r)
   local g=readings(r).gear
   return (r.car.speedKmh and math.floor(r.car.speedKmh+.5)..' km/h' or '—')..'   M '..(g and gearText(g) or '—')
@@ -2119,6 +2087,31 @@ local function drawRecord(rows,W,u)
   fit('#'..f.num..'   '..f.name,21*u,x+13*u,y+33*u,248*u,COL.white())
   drawTextRight(fmtLap(f.ms),24*u,x+403*u,y+31*u,COL.purple())
 end
+-- Compact telemetry: exact same source as the full information panel.
+function TV.drawCompact(rows,k,W,H,u)
+  local r=rows[k]
+  local data=readings(r)
+  local w,h=480*u,88*u
+  local x,y=(W-w)/2,H-h-36*u
+  box(x,y,w,h,night) box(x,y,w,3*u,gold)
+  box(x,y+3*u,47*u,25*u,gold)
+  drawTextCenter('P'..k,14*u,x+23*u,y+7*u,night)
+  fit(r.info.name,15*u,x+56*u,y+6*u,350*u,COL.white())
+  drawTextRight('KCR TV',11*u,x+w-8*u,y+8*u,gold)
+  drawTextCenter(data.gear~=nil and gearText(data.gear) or '—',33*u,x+40*u,y+30*u,gold)
+  drawTextCenter('MARCHA',9*u,x+40*u,y+69*u,COL.dim())
+  drawTextCenter(r.car.speedKmh and tostring(math.floor(r.car.speedKmh+.5)) or '—',27*u,x+127*u,y+34*u,COL.white())
+  drawTextCenter('KM/H',9*u,x+127*u,y+69*u,COL.dim())
+  for j,v in ipairs({'GAS','FRENO'}) do
+    local val=data[j==1 and 'gas' or 'brake']
+    local yy=y+(33+(j-1)*25)*u
+    drawText(v,11*u,x+191*u,yy,COL.dim())
+    drawTextRight(pct(val),12*u,x+w-11*u,yy,COL.white())
+    box(x+246*u,yy+3*u,177*u,8*u,slate)
+    if val~=nil then box(x+246*u,yy+3*u,177*u*math.max(0,math.min(1,val)),8*u,j==1 and COL.throttle() or COL.brake()) end
+  end
+end
+
 local function television(rows,k,kind,len,W,H,u)
   local r=rows[k]
   local data=readings(r)
@@ -2168,7 +2161,6 @@ local function television(rows,k,kind,len,W,H,u)
     else linkText=(TV.channel or TV.sharedChannel) and 'TV LINK: 0 PAQUETES' or 'TV LINK: SIN RECEPTOR CSP' end
   else linkText='TV LINK: SIN DATOS DE ESTE PILOTO' end
   drawTextRight(linkText,12*u,x+777*u,y+163*u,gold)
-  orderBox(rows,k,kind,len,W,H,u)
 end
 
 local FLAG_FILL = {
@@ -2184,10 +2176,10 @@ local FLAG_FILL = {
 local function statusLayout(u,W)
   local T=S.track
   local compact=not T or T.color=='green'
-  local bw,bh=(compact and 500 or 650)*u,(compact and 56 or 78)*u
+  local bw,bh=(compact and 390 or 490)*u,(T and T.detail and 58 or compact and 40 or 44)*u
   local x,y=(W-bw)/2,CONFIG.statusTop*u
-  local bottom=y+bh+20*u
-  if T and T.sc and T.sc.present then bottom=bottom+31*u end
+  local bottom=y+bh+15*u
+  if T and T.sc and T.sc.present then bottom=bottom+25*u end
   return x,y,bw,bh,bottom
 end
 
@@ -2197,7 +2189,8 @@ local function drawTrackStatus(u,W)
   local x,y,bw,bh,bottom=statusLayout(u,W)
   local fill=FLAG_FILL[T.color] or FLAG_FILL.green
   local ink=rgbm(fill[2][1],fill[2][2],fill[2][3],1)
-  local bg=rgbm(fill[1][1],fill[1][2],fill[1][3],1)
+  local pulse=T.color=='green' and 1 or (.72+.28*(.5+.5*math.cos(S.now*2*math.pi/2.5)))
+  local bg=rgbm(fill[1][1]*pulse,fill[1][2]*pulse,fill[1][3]*pulse,1)
   local dark=rgbm(.025,.035,.055,1)
   local white=rgbm(1,1,1,1)
   local function rect(a,b,c,d,col,round)
@@ -2206,7 +2199,7 @@ local function drawTrackStatus(u,W)
   -- Sin marco exterior: placa de color directamente sobre la retransmisión.
   rect(x,y,x+bw,y+bh,bg,4*u)
   local alert=T.color=='yellow' or T.color=='red' or T.color=='orange'
-  local bar=alert and rgbm(1,1,1,.65+.30*(.5+.5*math.sin(S.now*5))) or white
+  local bar=T.color~='green' and rgbm(pulse,pulse,pulse,1) or white
   if T.color=='chequered' then
     -- Dos banderas completas en blanco y negro, separadas por placa central.
     local sq=bh/4
@@ -2215,27 +2208,27 @@ local function drawTrackStatus(u,W)
       for r=0,3 do
         for c=0,cols-1 do
           rect(left+c*sq,y+r*sq,left+(c+1)*sq,y+(r+1)*sq,
-               (r+c)%2==0 and white or dark)
+               (r+c)%2==0 and rgbm(pulse,pulse,pulse,1) or dark)
         end
       end
     end
     rect(x+cols*sq,y,x+bw-cols*sq,y+bh,dark)
   else
-    rect(x+5*u,y+5*u,x+15*u,y+bh-5*u,bar,2*u)
-    rect(x+bw-15*u,y+5*u,x+bw-5*u,y+bh-5*u,bar,2*u)
+    rect(x+4*u,y+4*u,x+12*u,y+bh-4*u,bar,2*u)
+    rect(x+bw-12*u,y+4*u,x+bw-4*u,y+bh-4*u,bar,2*u)
     if alert then
-      rect(x+23*u,y+7*u,x+bw-23*u,y+10*u,bar,1*u)
-      rect(x+23*u,y+bh-10*u,x+bw-23*u,y+bh-7*u,bar,1*u)
+      rect(x+19*u,y+4*u,x+bw-19*u,y+6*u,bar,1*u)
+      rect(x+19*u,y+bh-6*u,x+bw-19*u,y+bh-4*u,bar,1*u)
     end
   end
-  local font=(T.color=='green' and 28 or 34)*u
+  local font=(T.color=='green' and 22 or 25)*u
   local available=bw-(T.color=='chequered' and 2*bh*5/4+20*u or 55*u)
-  while textWidth(T.text,font)>available and font>18*u do font=font-1*u end
+  while textWidth(T.text,font)>available and font>14*u do font=font-1*u end
   if T.key=='fcy' and T.detail then
-    drawTextCenter(T.text,math.min(font,30*u),W/2,y+15*u,ink)
-    local fs=18*u
+    drawTextCenter(T.text,math.min(font,24*u),W/2,y+9*u,ink)
+    local fs=15*u
     while textWidth(T.detail,fs)>available and fs>11*u do fs=fs-1*u end
-    drawTextCenter(T.detail,fs,W/2,y+49*u,ink)
+    drawTextCenter(T.detail,fs,W/2,y+34*u,ink)
   else
     drawTextCenter(T.text,font,W/2,y+(bh-font)/2-2*u,ink)
   end
@@ -2254,16 +2247,16 @@ local function drawTrackStatus(u,W)
     local txt=hot and dark or white
     if T.all and ALL[T.all] then c=ALL[T.all] txt=T.all=='red' and white or dark end
     if T.color=='chequered' then c=dark txt=white end
-    rect(sx,y+bh+6*u,sx+sw,y+bh+18*u,c,2*u)
-    drawTextCenter('S'..k,9*u,sx+sw/2,y+bh+7*u,txt)
+    rect(sx,y+bh+4*u,sx+sw,y+bh+14*u,c,2*u)
+    drawTextCenter('S'..k,8*u,sx+sw/2,y+bh+4*u,txt)
   end
   if T.sc and T.sc.present then
-    local cw,ch=210*u,27*u
-    local cx,cy=(W-cw)/2,y+bh+24*u
+    local cw,ch=162*u,21*u
+    local cx,cy=(W-cw)/2,y+bh+19*u
     local on=T.sc.active
     rect(cx-2*u,cy-2*u,cx+cw+2*u,cy+ch+2*u,dark,4*u)
     rect(cx,cy,cx+cw,cy+ch,on and ALL.orange or dark,3*u)
-    drawTextCenter(on and 'SC  ON TRACK' or 'SC  IN PIT',17*u,W/2,cy+4*u,on and dark or white)
+    drawTextCenter(on and 'SC  ON TRACK' or 'SC  IN PIT',13*u,W/2,cy+3*u,on and dark or white)
   end
 end
 
@@ -3487,8 +3480,9 @@ function PRO.directorPanel(rows,focus,W,H,u)
     {PRO.statsOn and 'DATOS ON' or 'DATOS OFF',function() PRO.statsOn=not PRO.statsOn end},
     {PRO.class or 'TODAS CLASES',PRO.cycleClass},
     {'REPETICIÓN  (R)',PRO.toggleReplay},
+    {TV.compact and 'TEL. BÁSICA [M]' or 'TEL. COMPLETA [M]',function() TV.toggleTelemetry() end},
   }
-  box(x,y,w,36*u+6*35*u,night) box(x,y,w,3*u,gold)
+  box(x,y,w,36*u+7*35*u+22*u,night) box(x,y,w,3*u,gold)
   drawText('KCR  /  REALIZADOR  [K]',17*u,x+10*u,y+8*u,gold)
   local mouse=try(ui.mousePos)
   for i,b in ipairs(buttons) do
@@ -3498,6 +3492,11 @@ function PRO.directorPanel(rows,focus,W,H,u)
     drawTextCenter(b[1],12*u,xx+83*u,yy+7*u,hover and gold or COL.white())
     if hover and ui.mouseClicked(0) then b[2]() end
   end
+  drawText(TV.clockStatus or 'SIN RELOJ KCR',11*u,x+10*u,y+(36+7*35+4)*u,COL.dim())
+end
+function TV.toggleTelemetry()
+  TV.compact=not TV.compact
+  TV.full=true
 end
 function PRO.step(rows,focus,d)
   TV.auto=false
@@ -3680,10 +3679,13 @@ local function drawHud()
   for k,r in ipairs(rows) do
     if r.i==focusIdx then
       if kind=='race' or TV.full then
-        television(rows,k,kind,trackLen,W,H,u)
-        if kind=='race' then PRO.drawPit(r,W/2-395*u,H-257*u,790*u,u) end
+        if TV.compact then TV.drawCompact(rows,k,W,H,u)
+        else
+          television(rows,k,kind,trackLen,W,H,u)
+          if kind=='race' then PRO.drawPit(r,W/2-395*u,H-257*u,790*u,u) end
+        end
       else
-        drawTimingPanel(r,rows,u,W,H,k,kind) orderBox(rows,k,kind,trackLen,W,H,u)
+        drawTimingPanel(r,rows,u,W,H,k,kind)
         PRO.drawPrediction(r,rows[1],W,H,u,kind)
       end
       PRO.drawHistory(r,rows,W,H,u)
@@ -3722,7 +3724,19 @@ local function drawSlotDebug()
   end
 end
 
-if ac.log then pcall(ac.log,'KCR TV 3.3 cargado / J muestra u oculta HUD') end
+local function drawHudNotice()
+  if not S.hudNoticeUntil or S.now>=S.hudNoticeUntil then return end
+  local c=try(ac.getCar,0)
+  local ss=ui.windowSize()
+  local u=math.min(ss.x/1920,ss.y/1080)
+  local x,y=ss.x/2-250*u,130*u
+  box(x,y,500*u,79*u,night) box(x,y,500*u,3*u,gold)
+  drawText('KCR TV 3.4  /  DIAGNÓSTICO J',16*u,x+10*u,y+8*u,gold)
+  drawText('TU SLOT: CAR_'..tostring(c and slotOf(c,0) or '?')..'   /   HUD '..(S.hud and isHudClient() and 'VISIBLE' or (next(CONFIG.hudSlots) and not isHudClient() and 'NO AUTORIZADO' or 'OCULTO')),15*u,x+10*u,y+31*u,COL.white())
+  fit('HUD SLOTS: '..slotsText(CONFIG.hudSlots),13*u,x+10*u,y+54*u,480*u,COL.dim())
+end
+
+if ac.log then pcall(ac.log,'KCR TV 3.4 cargado / J muestra u oculta HUD') end
 function script.drawUI(dt)
   local ok, err = pcall(function()
     local k1 = ui.KeyIndex and ui.KeyIndex[CONFIG.keyToggleMode]
@@ -3754,6 +3768,7 @@ function script.drawUI(dt)
       if pressed('B') then PIP.enabled=not PIP.enabled PIP.selected={} if not PIP.enabled then PIP.pair=nil releasePip() end end
       if pressed('N') then PIP.neutral=not PIP.neutral releasePip() end
       if pressed('U') then TV.full=not TV.full end
+      if pressed(CONFIG.keyTelemetry) then TV.toggleTelemetry() end
       if pressed('K') then PRO.panel=not PRO.panel end
       if pressed('G') then PRO.graph=not PRO.graph end
       if pressed('C') then PRO.cycleClass() end
