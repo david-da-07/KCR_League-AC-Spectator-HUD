@@ -248,7 +248,7 @@ local function initAutoHud()
   S.hudAutoInitialized=true
   -- Aviso breve independiente del permiso de HUD para comprobar el slot real.
 
-if ac.log then pcall(ac.log,'KCR TV 3.4 | local CAR_'..tostring(slotOf(c,0))..' | HUD slots: '..slotsText(CONFIG.hudSlots)) end
+if ac.log then pcall(ac.log,'KCR TV 3.4.1 | local CAR_'..tostring(slotOf(c,0))..' | HUD slots: '..slotsText(CONFIG.hudSlots)) end
   if S.manualHudOverride then return end
   if next(CONFIG.hudSlots)~=nil then S.hud=inList(CONFIG.hudSlots,slotOf(c,0))
   elseif CONFIG.autoHudForSafetyCar and inList(CONFIG.safetyCarSlots,slotOf(c,0)) then S.hud=true end
@@ -1248,17 +1248,29 @@ local function updateTrack(sim, kind, laps, timed)
   -- En SC/FCY o roja no confundimos coches ralentizados por Dirección con accidentes.
   if state=='SafetyCar' or state=='FCY' or state=='Yellow' or state=='RedFlag' or state=='RedFlagFormation' or state=='Finished' then incidents={} end
   if f and f[3]=='yellow' then
-    local index=tonumber(field(sim,'raceFlagCause'))
-    local cause=index and index>=0 and index<(sim.carsCount or 0) and try(ac.getCar,index)
-    if waiting or (cause and (cause.isInPitlane or field(cause,'isInPit'))) then f=nil
-    elseif cause then
-      local k=sectorIndex(cause.splinePosition or 0)
-      if not hz[k] then hz[k]=true hzList[#hzList+1]=k table.sort(hzList) end
-      local slot=slotOf(cause,index)
-      local cs=S.cars[index]
-      if not f[4] and state~='FCY' and state~='Yellow' and state~='RedFlag' and state~='RedFlagFormation' and state~='Finished'
-          and cause.isConnected and cs and not inList(CONFIG.hiddenSlots,slot) and not inList(CONFIG.safetyCarSlots,slot) then
-        incidents[index]={who=cs.who,exact=true}
+    -- CSP's Caution is LOCAL to the viewer, not a race-wide instruction.
+    -- Do not promote an unmapped alert from the spectator/SC/box to the broadcast.
+    if waiting then f=nil
+    elseif not f[4] then
+      local index=tonumber(field(sim,'raceFlagCause'))
+      local cause=index and index>=0 and index<(sim.carsCount or 0) and try(ac.getCar,index)
+      local sp=cause and tonumber(field(cause,'splinePosition'))
+      local slot=cause and slotOf(cause,index)
+      local valid=cause and cause.isConnected and not cause.isInPitlane and not field(cause,'isInPit')
+        and not inList(CONFIG.hiddenSlots,slot) and not inList(CONFIG.safetyCarSlots,slot)
+        and sp and sp>=0 and sp<=1
+      if not valid then
+        -- Only genuine, independently detected sectors may still be yellow.
+        -- An unknown/local cause alone must never produce AMARILLA with 3 green sectors.
+        f=nil
+      else
+        local k=sectorIndex(sp)
+        if not hz[k] then hz[k]=true hzList[#hzList+1]=k table.sort(hzList) end
+        local cs=S.cars[index]
+        if state~='FCY' and state~='Yellow' and state~='RedFlag' and state~='RedFlagFormation' and state~='Finished'
+            and state~='SafetyCar' and cs then
+          incidents[index]={who=cs.who,exact=true}
+        end
       end
     end
   end
@@ -1292,7 +1304,7 @@ local function updateTrack(sim, kind, laps, timed)
     T.key, T.text, T.color, T.all = 'sc', 'SAFETY CAR', 'orange', 'orange'
   elseif (f and f[3] == 'chequered') or (derivedFinish and not f) then
     T.key, T.text, T.color = 'chequered', 'CHEQUERED FLAG', 'chequered'
-  elseif (f and f[3] == 'yellow') or (CONFIG.stoppedCarBanner and not f and #hzList > 0) then
+  elseif (f and f[3] == 'yellow' and (f[4] or #hzList>0)) or (CONFIG.stoppedCarBanner and not f and #hzList > 0) then
     local global = f and f[3] == 'yellow' and f[4]
     local txt = f and f[3] == 'yellow' and f[2] or 'YELLOW FLAG'
     if global then
@@ -3731,12 +3743,12 @@ local function drawHudNotice()
   local u=math.min(ss.x/1920,ss.y/1080)
   local x,y=ss.x/2-250*u,130*u
   box(x,y,500*u,79*u,night) box(x,y,500*u,3*u,gold)
-  drawText('KCR TV 3.4  /  DIAGNÓSTICO J',16*u,x+10*u,y+8*u,gold)
+  drawText('KCR TV 3.4.1  /  DIAGNÓSTICO J',16*u,x+10*u,y+8*u,gold)
   drawText('TU SLOT: CAR_'..tostring(c and slotOf(c,0) or '?')..'   /   HUD '..(S.hud and isHudClient() and 'VISIBLE' or (next(CONFIG.hudSlots) and not isHudClient() and 'NO AUTORIZADO' or 'OCULTO')),15*u,x+10*u,y+31*u,COL.white())
   fit('HUD SLOTS: '..slotsText(CONFIG.hudSlots),13*u,x+10*u,y+54*u,480*u,COL.dim())
 end
 
-if ac.log then pcall(ac.log,'KCR TV 3.4 cargado / J muestra u oculta HUD') end
+if ac.log then pcall(ac.log,'KCR TV 3.4.1 cargado / J muestra u oculta HUD') end
 function script.drawUI(dt)
   local ok, err = pcall(function()
     local k1 = ui.KeyIndex and ui.KeyIndex[CONFIG.keyToggleMode]
